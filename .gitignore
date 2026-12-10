@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Testing & linting
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment variables & logs
+.env
+.env.*
+*.log
+
+# Sequence databases & raw proteomes (reproducible via scripts/setup_sequences.py)
+data/sequences/*.pkl
+data/sequences/*.fasta
+data/sequences/*.fa
+data/sequences/*.tsv.gz
+
+# Cached features, model checkpoints, and experiment runs
+features/*
+!features/.gitkeep
+runs/*
+!runs/.gitkeep
+
+# External weights & cloned baseline repos
+external/PPLM/weights/*.pt
+external/PPLM/weights/*.pkl
+external/DeepAraPPI/
+external/ESMAraPPI/
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+Thumbs.db
+.DS_Store
+desktop.ini

@@ -1,0 +1,6 @@
+suite: DeepAraPPI
+splits:
+  c1_train: data/deeparappi/c1_train.tsv
+  c2_test: data/deeparappi/c2_test.tsv
+  c3_test: data/deeparappi/c3_test.tsv
+  rice_test: data/deeparappi/rice_test.tsv

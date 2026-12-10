@@ -1,0 +1,59 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Script: Train & Evaluate All Published Baselines on ESMAraPPI
+# (ESMAraPPI, ARACoFusion, DeepAraPPI)
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+# ==============================================================================
+#PBS -N baselines_esmarappi
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=16:00:00
+#PBS -j oe
+#PBS -o baselines_esmarappi.log
+
+if [ -d "$PBS_O_WORKDIR/baselines" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/baselines" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+ARA_SEQ_DB="${ARA_SEQ_DB:-data/sequences/uniprot_arabidopsis_final.pkl}"
+ESM1B_ARA="features/baselines/esm1b_t33_650M_UR50S_ara.pkl"
+DEEPARAPPI_ASSETS="features/baselines/deeparappi_assets.pkl"
+
+mkdir -p features/baselines runs/baselines/esmarappi
+
+python -u baselines/extract_esm1b_embeddings.py \
+    --seq_db "$ARA_SEQ_DB" \
+    --output "$ESM1B_ARA" \
+    --gpu_id 0 --resume
+
+python -u baselines/prepare_deeparappi_assets.py \
+    --repo_dir external/DeepAraPPI \
+    --seq_db "$ARA_SEQ_DB" \
+    --output "$DEEPARAPPI_ASSETS"
+
+python -u baselines/train_esmarappi.py \
+    --suite ESMAraPPI \
+    --embeddings "$ESM1B_ARA" \
+    --gpu_id 0
+
+python -u baselines/train_aracofusion.py \
+    --suite ESMAraPPI \
+    --embeddings "$ESM1B_ARA" \
+    --gpu_id 0
+
+python -u baselines/train_deeparappi.py \
+    --suite ESMAraPPI \
+    --assets "$DEEPARAPPI_ASSETS" \
+    --gpu_id 0

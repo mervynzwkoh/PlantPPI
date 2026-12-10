@@ -1,0 +1,50 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Template: Train & Evaluate a New PlantPPI Model (`scripts/train.py`)
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+#
+# Usage:
+#   qsub -v DATASET_CFG=configs/datasets/deeparappi.yaml,MODEL_CFG=configs/models/example_mlp.yaml,EMB_PKL=features/baselines/esm1b_t33_650M_UR50S_ara.pkl,EXP_NAME=example_mlp_deeparappi hpc/run_train_model.pbs
+# ==============================================================================
+#PBS -N plantppi_train
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=08:00:00
+#PBS -j oe
+#PBS -o plantppi_train.log
+
+if [ -d "$PBS_O_WORKDIR/scripts" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/scripts" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+DATASET_CFG="${DATASET_CFG:-configs/datasets/deeparappi.yaml}"
+MODEL_CFG="${MODEL_CFG:-configs/models/example_mlp.yaml}"
+EMB_PKL="${EMB_PKL:-features/baselines/esm1b_t33_650M_UR50S_ara.pkl}"
+RICE_EMB_PKL="${RICE_EMB_PKL:-features/baselines/esm1b_t33_650M_UR50S_rice.pkl}"
+EXP_NAME="${EXP_NAME:-example_mlp_run}"
+
+CMD=(python -u scripts/train.py
+    --dataset "$DATASET_CFG"
+    --model "$MODEL_CFG"
+    --embeddings "$EMB_PKL"
+    --exp_name "$EXP_NAME"
+    --gpu_id 0)
+
+if [ -f "$RICE_EMB_PKL" ]; then
+    CMD+=(--rice_embeddings "$RICE_EMB_PKL")
+fi
+
+echo "Running: ${CMD[*]}"
+"${CMD[@]}"

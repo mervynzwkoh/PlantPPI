@@ -1,0 +1,5 @@
+suite: ESMAraPPI
+splits:
+  c1_train: data/esmarappi/c1_train.tsv
+  c2_test: data/esmarappi/c2_test.tsv
+  c3_test: data/esmarappi/c3_test.tsv

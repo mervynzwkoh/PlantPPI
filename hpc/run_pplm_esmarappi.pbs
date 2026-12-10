@@ -1,0 +1,96 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Script: Train & Evaluate PPLM-PPI Head on ESMAraPPI
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+# ==============================================================================
+#PBS -N pplm_esmarappi
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=24:00:00
+#PBS -j oe
+#PBS -o pplm_esmarappi.log
+
+if [ -d "$PBS_O_WORKDIR/pplm_training" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/pplm_training" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+DATA_DIR="data/esmarappi"
+C1_DATASET="$DATA_DIR/c1_train.tsv"
+C2_DATASET="$DATA_DIR/c2_test.tsv"
+C3_DATASET="$DATA_DIR/c3_test.tsv"
+
+SEQ_DB="data/sequences/uniprot_arabidopsis_final.pkl"
+
+FEAT_DIR_C1="features/pplm/ESMAraPPI_C1"
+FEAT_DIR_C2="features/pplm/ESMAraPPI_C2"
+FEAT_DIR_C3="features/pplm/ESMAraPPI_C3"
+
+RUN_DIR="runs/pplm/esmarappi"
+MODEL_DIR="$RUN_DIR/checkpoints"
+RESULT_DIR="$RUN_DIR/results"
+ENSEMBLE_WEIGHTS="$MODEL_DIR/ppi_plant_models.pkl"
+
+mkdir -p "$FEAT_DIR_C1" "$FEAT_DIR_C2" "$FEAT_DIR_C3" "$MODEL_DIR/splits" "$RESULT_DIR"
+
+python -u pplm_training/extract_features.py --input "$C1_DATASET" --output_dir "$FEAT_DIR_C1" --seq_db "$SEQ_DB" --gpu_id 0 --resume
+python -u pplm_training/extract_features.py --input "$C2_DATASET" --output_dir "$FEAT_DIR_C2" --seq_db "$SEQ_DB" --gpu_id 0 --resume
+python -u pplm_training/extract_features.py --input "$C3_DATASET" --output_dir "$FEAT_DIR_C3" --seq_db "$SEQ_DB" --gpu_id 0 --resume
+
+for mode in mean max min; do
+    for round in 0 1 2 3 4 5 6 7 8 9; do
+        python -u pplm_training/train_ppi_head.py \
+            "$MODEL_DIR/PPLM-PPI.inter_intra_attn_embed.$mode" \
+            --feat_dir "$FEAT_DIR_C1" \
+            --split_dir "$MODEL_DIR/splits" \
+            --pair_list "$C1_DATASET" \
+            --dataset_prefix "esmarappi_c1" \
+            --mode "PPI_inter_intra_attn_embed_$mode" \
+            --cross_round "$round" \
+            --seed_round 1 \
+            --epochs 15 --batch_size 512 --learning_rate 5e-5 --gpu_id 0
+    done
+done
+
+python -u pplm_training/select_top_models.py \
+    --model_dir "$MODEL_DIR" \
+    --output "$ENSEMBLE_WEIGHTS" \
+    --top_k 5 --modes mean max min --seed_round 1
+
+MEAN_LIST="$MODEL_DIR/PPLM-PPI.inter_intra_attn_embed.mean.round_1.top5_list"
+MAX_LIST="$MODEL_DIR/PPLM-PPI.inter_intra_attn_embed.max.round_1.top5_list"
+MIN_LIST="$MODEL_DIR/PPLM-PPI.inter_intra_attn_embed.min.round_1.top5_list"
+
+run_test_suite() {
+    local split_tag="$1"
+    local input_tsv="$2"
+    local feat_dir="$3"
+
+    python -u pplm_training/test_ppi_head.py --input "$input_tsv" --feat_dir "$feat_dir" --mean_path "$MEAN_LIST" --output "$RESULT_DIR/esmarappi_${split_tag}_mean_scores.csv" --out_path_prefix "$RESULT_DIR/esmarappi_${split_tag}_mean" --test_name "$split_tag" --order_mode both --batch_size 512 --gpu_id 0
+    python -u pplm_training/test_ppi_head.py --input "$input_tsv" --feat_dir "$feat_dir" --max_path "$MAX_LIST" --output "$RESULT_DIR/esmarappi_${split_tag}_max_scores.csv" --out_path_prefix "$RESULT_DIR/esmarappi_${split_tag}_max" --test_name "$split_tag" --order_mode both --batch_size 512 --gpu_id 0
+    python -u pplm_training/test_ppi_head.py --input "$input_tsv" --feat_dir "$feat_dir" --min_path "$MIN_LIST" --output "$RESULT_DIR/esmarappi_${split_tag}_min_scores.csv" --out_path_prefix "$RESULT_DIR/esmarappi_${split_tag}_min" --test_name "$split_tag" --order_mode both --batch_size 512 --gpu_id 0
+    python -u pplm_training/test_ppi_head.py --input "$input_tsv" --feat_dir "$feat_dir" --mean_path "$MEAN_LIST" --max_path "$MAX_LIST" --output "$RESULT_DIR/esmarappi_${split_tag}_combine_mean_max_scores.csv" --out_path_prefix "$RESULT_DIR/esmarappi_${split_tag}_combine_mean_max" --test_name "$split_tag" --order_mode both --batch_size 512 --gpu_id 0
+    python -u pplm_training/test_ppi_head.py --input "$input_tsv" --feat_dir "$feat_dir" --mean_path "$MEAN_LIST" --max_path "$MAX_LIST" --min_path "$MIN_LIST" --output "$RESULT_DIR/esmarappi_${split_tag}_combine_mean_max_min_scores.csv" --out_path_prefix "$RESULT_DIR/esmarappi_${split_tag}_combine_mean_max_min" --test_name "$split_tag" --order_mode both --batch_size 512 --gpu_id 0
+    python -u pplm_training/test_ppi_head.py --input "$input_tsv" --feat_dir "$feat_dir" --mean_path "$MEAN_LIST" --min_path "$MIN_LIST" --output "$RESULT_DIR/esmarappi_${split_tag}_combine_mean_min_scores.csv" --out_path_prefix "$RESULT_DIR/esmarappi_${split_tag}_combine_mean_min" --test_name "$split_tag" --order_mode both --batch_size 512 --gpu_id 0
+}
+
+run_test_suite "c2" "$C2_DATASET" "$FEAT_DIR_C2"
+run_test_suite "c3" "$C3_DATASET" "$FEAT_DIR_C3"
+
+python -u scripts/evaluate.py \
+    --esm_c2 "$RESULT_DIR/esmarappi_c2_combine_mean_max_scores.csv" \
+    --esm_c3 "$RESULT_DIR/esmarappi_c3_combine_mean_max_scores.csv" \
+    --pooling_ablation_dir "$RESULT_DIR" \
+    --suite ESMAraPPI \
+    --output_dir "$RESULT_DIR"
