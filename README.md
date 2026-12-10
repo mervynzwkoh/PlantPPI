@@ -2,12 +2,15 @@
 
 A clean, experiment-focused repository for designing, trialing, and benchmarking **new model architectures** for plant protein-protein interaction (PPI) prediction on the **DeepAraPPI** and **ESMAraPPI** benchmarks.
 
+> **Project Context & Agent Guide:** See [`docs/PROJECT_CONTEXT.md`](docs/PROJECT_CONTEXT.md) for research objectives, dataset specifications, reference models, benchmark tables, and cross-species transfer analysis, and [`AGENTS.md`](AGENTS.md) for coding-agent guardrails.
+
 ---
 
 ## Repository Structure
 
 ```text
 PlantPPI/
+├── AGENTS.md            # Coding-agent rules & pointer to docs/PROJECT_CONTEXT.md
 ├── data/                # Canonical DeepAraPPI & ESMAraPPI TSV splits + sequence rescue files
 ├── models/              # New PPI architectures (BasePPIModel + MODEL_REGISTRY)
 ├── configs/             # YAML dataset & model configs for rapid experimentation
@@ -17,7 +20,9 @@ PlantPPI/
 ├── pplm_training/       # Existing PPLM training & inference pipeline (scripts only)
 ├── hpc/                 # NSCC ASPIRE 2A (A100 40GB) PBS job templates
 ├── external/PPLM/       # PPLM git submodule
-├── docs/papers/         # Reference model PDFs (DeepAraPPI, ESMAraPPI, ARACoFusion)
+├── docs/
+│   ├── PROJECT_CONTEXT.md  # Full scientific, benchmark, and engineering context
+│   └── papers/             # Reference model PDFs (DeepAraPPI, ESMAraPPI, ARACoFusion)
 ├── features/            # Cached embeddings/features (gitignored)
 ├── runs/                # Experiment outputs: runs/<exp_name>/ (gitignored)
 └── tests/               # Dataset, metric, and model smoke tests
