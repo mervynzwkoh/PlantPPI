@@ -1,0 +1,79 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Template: Extract Multi-Stat Pooled .pkl & Segment HDF5 PLM Features
+# NSCC ASPIRE 2A (NVIDIA A100 40GB, Offline Compute Node)
+#
+# Pre-requisite on login node:
+#   bash hpc/setup_hpc_cache.sh
+#
+# Usage:
+#   qsub -v BACKBONE=esm2_650m hpc/run_extract_plm.pbs
+#   qsub -v BACKBONE=prostt5,BATCH_SIZE=8,POOL_TOKENS=64 hpc/run_extract_plm.pbs
+# ==============================================================================
+#PBS -N plantppi_extract_plm
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=06:00:00
+#PBS -j oe
+#PBS -o plantppi_extract_plm.log
+
+set -e
+
+if [ -d "$PBS_O_WORKDIR/scripts" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/scripts" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+
+conda activate plant_ppi
+
+BACKBONE="${BACKBONE:-esm2_650m}"
+POOL_TOKENS="${POOL_TOKENS:-64}"
+BATCH_SIZE="${BATCH_SIZE:-8}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-1536}"
+OUT_DIR="${OUT_DIR:-features/plm}"
+mkdir -p "$OUT_DIR"
+
+echo "=== Extracting Arabidopsis ($BACKBONE, pool_tokens=$POOL_TOKENS) ==="
+python -u scripts/extract_plm_features.py \
+    --backbone "$BACKBONE" \
+    --species arabidopsis \
+    --pooled_output "${OUT_DIR}/${BACKBONE}_ara_pooled.pkl" \
+    --h5_output "${OUT_DIR}/${BACKBONE}_ara_tok${POOL_TOKENS}.h5" \
+    --pool_tokens "$POOL_TOKENS" \
+    --max_seq_len "$MAX_SEQ_LEN" \
+    --batch_size "$BATCH_SIZE" \
+    --amp_dtype bf16 \
+    --cache_dir "$HF_HOME" \
+    --local_files_only \
+    --resume \
+    --gpu_id 0
+
+echo "=== Extracting Rice ($BACKBONE, pool_tokens=$POOL_TOKENS) ==="
+python -u scripts/extract_plm_features.py \
+    --backbone "$BACKBONE" \
+    --species rice \
+    --pooled_output "${OUT_DIR}/${BACKBONE}_rice_pooled.pkl" \
+    --h5_output "${OUT_DIR}/${BACKBONE}_rice_tok${POOL_TOKENS}.h5" \
+    --pool_tokens "$POOL_TOKENS" \
+    --max_seq_len "$MAX_SEQ_LEN" \
+    --batch_size "$BATCH_SIZE" \
+    --amp_dtype bf16 \
+    --cache_dir "$HF_HOME" \
+    --local_files_only \
+    --resume \
+    --gpu_id 0
+
+echo "=== Extraction complete for $BACKBONE ==="

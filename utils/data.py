@@ -3,7 +3,7 @@
 import os
 import pickle
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import yaml
 
@@ -128,3 +128,279 @@ class PairEmbeddingDataset:
         if self.random_swap and self._torch.rand(1).item() < 0.5:
             p1, p2 = p2, p1
         return self.embedding_dict[p1], self.embedding_dict[p2], float(label)
+
+
+def load_embedding_dict(
+    pkl_path: Union[str, Path],
+    stats: Optional[Sequence[str]] = None,
+) -> Dict[str, "torch.Tensor"]:
+    """
+    Load a pickled `{protein_id: Tensor | ndarray | dict[stat -> Tensor]}` file.
+
+    When values are dicts (e.g. `{"mean": ..., "max": ..., "std": ...}` produced by
+    `scripts/extract_plm_features.py`), concatenates the requested `stats` in order
+    (defaults to `("mean", "max")` if present, else sorted keys).
+    """
+    import torch
+
+    with open(pkl_path, "rb") as f:
+        raw = pickle.load(f)
+
+    out: Dict[str, torch.Tensor] = {}
+    for k, v in raw.items():
+        if isinstance(v, dict):
+            if stats is not None:
+                chosen_keys = list(stats)
+            elif "mean" in v and "max" in v:
+                chosen_keys = ["mean", "max"]
+            else:
+                chosen_keys = sorted(v.keys())
+            parts = []
+            for sk in chosen_keys:
+                if sk not in v:
+                    raise KeyError(
+                        f"Stat '{sk}' missing for protein '{k}' in {pkl_path}. "
+                        f"Available keys: {sorted(v.keys())}"
+                    )
+                t = (
+                    v[sk].detach().cpu().float()
+                    if torch.is_tensor(v[sk])
+                    else torch.as_tensor(v[sk], dtype=torch.float32)
+                )
+                parts.append(t.reshape(-1))
+            out[k] = torch.cat(parts, dim=0)
+        else:
+            t = (
+                v.detach().cpu().float()
+                if torch.is_tensor(v)
+                else torch.as_tensor(v, dtype=torch.float32)
+            )
+            out[k] = t.reshape(-1)
+    return out
+
+
+def merge_multi_embeddings(
+    emb_paths: Sequence[Union[str, Path]],
+    rice_emb_paths: Optional[Sequence[Union[str, Path]]] = None,
+    stats: Optional[Sequence[str]] = None,
+) -> Tuple[Dict[str, "torch.Tensor"], List[int]]:
+    """
+    Load and concatenate one or more per-protein `.pkl` embedding files by protein ID.
+
+    If `rice_emb_paths` is provided, it must align 1-to-1 with `emb_paths` (same
+    backbones in the same order) so Rice proteins receive the exact same modality layout.
+    Returns `(merged_dict, modality_dims)`.
+    """
+    import torch
+
+    if not emb_paths:
+        raise ValueError("emb_paths must contain at least one embedding file.")
+
+    if rice_emb_paths:
+        if len(rice_emb_paths) != len(emb_paths):
+            raise ValueError(
+                f"rice_emb_paths length ({len(rice_emb_paths)}) must match "
+                f"emb_paths length ({len(emb_paths)})."
+            )
+
+    per_backbone: List[Dict[str, torch.Tensor]] = []
+    modality_dims: List[int] = []
+    for idx, p in enumerate(emb_paths):
+        d = load_embedding_dict(p, stats=stats)
+        if rice_emb_paths and rice_emb_paths[idx] and os.path.exists(rice_emb_paths[idx]):
+            d.update(load_embedding_dict(rice_emb_paths[idx], stats=stats))
+        if not d:
+            raise ValueError(f"Loaded empty embedding dictionary from {p}")
+        sample_tensor = next(iter(d.values()))
+        modality_dims.append(int(sample_tensor.numel()))
+        per_backbone.append(d)
+
+    if len(per_backbone) == 1:
+        return per_backbone[0], modality_dims
+
+    common_prots = set(per_backbone[0].keys())
+    for d in per_backbone[1:]:
+        common_prots &= set(d.keys())
+
+    merged = {
+        prot: torch.cat([d[prot] for d in per_backbone], dim=0)
+        for prot in common_prots
+    }
+    return merged, modality_dims
+
+
+class MultiFeaturePairDataset:
+    """
+    Pairwise dataset supporting concatenated multi-PLM embeddings and modality dropout.
+    """
+
+    def __init__(
+        self,
+        pairs: List[Tuple[str, str, int]],
+        embedding_dict: Dict[str, "torch.Tensor"],
+        modality_dims: Optional[Sequence[int]] = None,
+        random_swap: bool = False,
+        modality_dropout: float = 0.0,
+    ) -> None:
+        import torch
+
+        self._torch = torch
+        self.pairs = pairs
+        self.embedding_dict = embedding_dict
+        self.modality_dims = list(modality_dims) if modality_dims else None
+        self.random_swap = random_swap
+        self.modality_dropout = float(modality_dropout)
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def _apply_modality_dropout(
+        self, xa: "torch.Tensor", xb: "torch.Tensor"
+    ) -> Tuple["torch.Tensor", "torch.Tensor"]:
+        if (
+            self.modality_dropout <= 0.0
+            or not self.modality_dims
+            or len(self.modality_dims) < 2
+        ):
+            return xa, xb
+        n_mod = len(self.modality_dims)
+        keep = [
+            self._torch.rand(1).item() >= self.modality_dropout for _ in range(n_mod)
+        ]
+        if not any(keep):
+            keep[int(self._torch.randint(0, n_mod, (1,)).item())] = True
+        if all(keep):
+            return xa, xb
+
+        scale = n_mod / float(sum(keep))
+        out_a, out_b = [], []
+        offset = 0
+        for dim, k in zip(self.modality_dims, keep):
+            sa = xa[offset : offset + dim]
+            sb = xb[offset : offset + dim]
+            if k:
+                out_a.append(sa * scale)
+                out_b.append(sb * scale)
+            else:
+                out_a.append(self._torch.zeros_like(sa))
+                out_b.append(self._torch.zeros_like(sb))
+            offset += dim
+        return self._torch.cat(out_a, dim=0), self._torch.cat(out_b, dim=0)
+
+    def __getitem__(self, idx: int):
+        p1, p2, label = self.pairs[idx]
+        if self.random_swap and self._torch.rand(1).item() < 0.5:
+            p1, p2 = p2, p1
+        xa = self.embedding_dict[p1]
+        xb = self.embedding_dict[p2]
+        if self.modality_dropout > 0.0:
+            xa, xb = self._apply_modality_dropout(xa, xb)
+        return xa, xb, float(label)
+
+
+class ResidueHDF5PairDataset:
+    """
+    Pairwise dataset for variable-length or segment-pooled `[L, D]` HDF5 caches.
+
+    Supports merging multiple HDF5 files (e.g., Arabidopsis + Rice) and optional
+    in-RAM preloading for fast GPU training when caches fit in host memory.
+    """
+
+    def __init__(
+        self,
+        pairs: List[Tuple[str, str, int]],
+        h5_paths: Union[str, Path, Sequence[Union[str, Path]]],
+        random_swap: bool = False,
+        preload_ram: bool = False,
+        max_len: Optional[int] = None,
+    ) -> None:
+        import h5py
+        import torch
+
+        self._h5py = h5py
+        self._torch = torch
+        self.pairs = pairs
+        self.random_swap = random_swap
+        self.max_len = max_len
+
+        if isinstance(h5_paths, (str, Path)):
+            self.h5_paths = [str(h5_paths)]
+        else:
+            self.h5_paths = [str(p) for p in h5_paths if p and os.path.exists(str(p))]
+
+        self._handles: Optional[List[object]] = None
+        self._prot_to_file: Dict[str, int] = {}
+        self._ram_cache: Optional[Dict[str, "torch.Tensor"]] = {} if preload_ram else None
+
+        needed = {p1 for p1, _, _ in pairs} | {p2 for _, p2, _ in pairs}
+        for file_idx, path in enumerate(self.h5_paths):
+            with h5py.File(path, "r") as f:
+                grp = f["embeddings"] if "embeddings" in f else f
+                for key in grp.keys():
+                    if key in needed and key not in self._prot_to_file:
+                        self._prot_to_file[key] = file_idx
+                        if preload_ram and self._ram_cache is not None:
+                            arr = grp[key][:]
+                            if max_len is not None and arr.shape[0] > max_len:
+                                arr = arr[:max_len]
+                            self._ram_cache[key] = torch.as_tensor(arr)
+
+    def covered_proteins(self) -> set:
+        return set(self._prot_to_file.keys())
+
+    def _ensure_open(self) -> None:
+        if self._handles is None:
+            self._handles = [self._h5py.File(p, "r") for p in self.h5_paths]
+
+    def _load_protein(self, prot_id: str) -> "torch.Tensor":
+        if self._ram_cache is not None:
+            return self._ram_cache[prot_id].float()
+        self._ensure_open()
+        assert self._handles is not None
+        f = self._handles[self._prot_to_file[prot_id]]
+        grp = f["embeddings"] if "embeddings" in f else f
+        arr = grp[prot_id][:]
+        if self.max_len is not None and arr.shape[0] > self.max_len:
+            arr = arr[: self.max_len]
+        return self._torch.as_tensor(arr, dtype=self._torch.float32)
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def __getitem__(self, idx: int):
+        p1, p2, label = self.pairs[idx]
+        if self.random_swap and self._torch.rand(1).item() < 0.5:
+            p1, p2 = p2, p1
+        return self._load_protein(p1), self._load_protein(p2), float(label)
+
+    def close(self) -> None:
+        if self._handles is not None:
+            for h in self._handles:
+                h.close()
+            self._handles = None
+
+
+def collate_residue_pairs(batch):
+    """Pad variable-length `(x_a [La, D], x_b [Lb, D], label)` samples with boolean masks."""
+    import torch
+
+    bsz = len(batch)
+    max_la = max(item[0].shape[0] for item in batch)
+    max_lb = max(item[1].shape[0] for item in batch)
+    dim = batch[0][0].shape[-1]
+
+    xa_pad = torch.zeros((bsz, max_la, dim), dtype=torch.float32)
+    xb_pad = torch.zeros((bsz, max_lb, dim), dtype=torch.float32)
+    mask_a = torch.zeros((bsz, max_la), dtype=torch.bool)
+    mask_b = torch.zeros((bsz, max_lb), dtype=torch.bool)
+    labels = torch.zeros((bsz,), dtype=torch.float32)
+
+    for i, (xa, xb, lbl) in enumerate(batch):
+        la, lb = xa.shape[0], xb.shape[0]
+        xa_pad[i, :la] = xa
+        xb_pad[i, :lb] = xb
+        mask_a[i, :la] = True
+        mask_b[i, :lb] = True
+        labels[i] = float(lbl)
+
+    return xa_pad, mask_a, xb_pad, mask_b, labels

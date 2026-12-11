@@ -1,0 +1,95 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Template: Phase 1 PlantPPI Architectural & Backbone Benchmark Suite
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+#
+# Runs:
+#   1. Backbone ablations (ESM-2 650M, ProstT5, Fused ESM-2 + ProstT5)
+#   2. Multi-PLM Spectral Bilinear vs. Node-Degree Disentangled PPI
+#   3. Both DeepAraPPI (C1/C2/C3/Rice) and ESMAraPPI (C1/C2/C3)
+#   4. Consolidated Pareto summary via `scripts/compare_runs.py`
+# ==============================================================================
+#PBS -N plantppi_phase1
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=08:00:00
+#PBS -j oe
+#PBS -o plantppi_phase1.log
+
+set -e
+
+if [ -d "$PBS_O_WORKDIR/scripts" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/scripts" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+PLM_DIR="${PLM_DIR:-features/plm}"
+ESM2_ARA="${PLM_DIR}/esm2_650m_ara_pooled.pkl"
+ESM2_RICE="${PLM_DIR}/esm2_650m_rice_pooled.pkl"
+PROST_ARA="${PLM_DIR}/prostt5_ara_pooled.pkl"
+PROST_RICE="${PLM_DIR}/prostt5_rice_pooled.pkl"
+
+run_exp() {
+    local suite_cfg="$1"
+    local model_cfg="$2"
+    local exp_name="$3"
+    local ara_embs="$4"
+    local rice_embs="$5"
+
+    echo "------------------------------------------------------------------"
+    echo "Running: $exp_name"
+    echo "------------------------------------------------------------------"
+    python -u scripts/train.py \
+        --dataset "$suite_cfg" \
+        --model "$model_cfg" \
+        --embeddings "$ara_embs" \
+        --rice_embeddings "$rice_embs" \
+        --stats mean max \
+        --exp_name "$exp_name" \
+        --gpu_id 0
+}
+
+# --- DeepAraPPI Suite (C1 -> C2, C3, Rice) ---
+if [ -f "$ESM2_ARA" ]; then
+    run_exp configs/datasets/deeparappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esm2_deeparappi "$ESM2_ARA" "$ESM2_RICE"
+    run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esm2_deeparappi "$ESM2_ARA" "$ESM2_RICE"
+fi
+
+if [ -f "$PROST_ARA" ]; then
+    run_exp configs/datasets/deeparappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_prostt5_deeparappi "$PROST_ARA" "$PROST_RICE"
+    run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_prostt5_deeparappi "$PROST_ARA" "$PROST_RICE"
+fi
+
+if [ -f "$ESM2_ARA" ] && [ -f "$PROST_ARA" ]; then
+    run_exp configs/datasets/deeparappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esm2_prostt5_deeparappi "${ESM2_ARA},${PROST_ARA}" "${ESM2_RICE},${PROST_RICE}"
+    run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esm2_prostt5_deeparappi "${ESM2_ARA},${PROST_ARA}" "${ESM2_RICE},${PROST_RICE}"
+
+    # --- ESMAraPPI Suite (C1 -> C2, C3) ---
+    run_exp configs/datasets/esmarappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esm2_prostt5_esmarappi "${ESM2_ARA},${PROST_ARA}" ""
+    run_exp configs/datasets/esmarappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esm2_prostt5_esmarappi "${ESM2_ARA},${PROST_ARA}" ""
+fi
+
+echo "=== Generating Consolidated Phase 1 Pareto Leaderboard ==="
+python -u scripts/compare_runs.py \
+    --runs_dir runs \
+    --output_csv runs/phase1_pareto_summary.csv \
+    --output_md runs/phase1_pareto_summary.md

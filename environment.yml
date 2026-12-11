@@ -20,3 +20,9 @@ dependencies:
       - --extra-index-url https://download.pytorch.org/whl/cu124
       - torch>=2.0.0
       - fair-esm>=2.0.0
+      - transformers>=4.40.0
+      - sentencepiece>=0.2.0
+      - peft>=0.11.0
+      - accelerate>=0.30.0
+      # Optional: uncomment to enable ESM-C 600M extraction (`--backbone esmc_600m`)
+      # - esm>=3.0.0

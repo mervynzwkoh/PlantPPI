@@ -1,0 +1,34 @@
+model:
+  name: multi_plm_spectral_bilinear
+  kwargs:
+    embed_dim: auto
+    modality_dims: auto
+    hidden_dim: 512
+    num_res_blocks: 2
+    bilinear_rank: 128
+    clf_hidden_dim: 256
+    dropout: 0.25
+    use_spectral_norm: true
+    normalize_latent: true
+
+training:
+  epochs: 50
+  batch_size: 256
+  lr: 0.0005
+  weight_decay: 0.001
+  warmup_epochs: 3
+  grad_clip: 1.0
+  val_split_mode: protein_disjoint
+  val_fraction: 0.18
+  n_folds: 1
+  patience: 12
+  seed: 42
+  symmetric_eval: true
+  modality_dropout: 0.15
+  calibrate_temperature: true
+  amp_dtype: bf16
+  loss:
+    name: bce_ranking
+    lambda_rank: 0.5
+    margin: 1.0
+    label_smoothing: 0.02

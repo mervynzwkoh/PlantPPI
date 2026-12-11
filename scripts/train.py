@@ -6,25 +6,34 @@ Trains any model registered in `models/` (`@register_model`) on DeepAraPPI or
 ESMAraPPI using a YAML dataset config and YAML model config, saving all
 artifacts cleanly to `runs/<exp_name>/`.
 
+Supports:
+  - Single or multi-PLM pooled `.pkl` caches (including multi-stat `{mean, max, std}` dicts)
+  - Protein-disjoint C2/C3-proxy internal validation & K-fold CV exclusively inside `c1_train`
+  - Pluggable imbalanced/debiased loss functions (`utils/losses.py`)
+  - Optional post-hoc temperature scaling fitted strictly on C1 validation logits
+  - Node-degree shortcutting diagnostic (Spearman rho on C2 test scores vs. C1 train degree)
+
 Example:
     python scripts/train.py \
         --dataset configs/datasets/deeparappi.yaml \
-        --model configs/models/example_mlp.yaml \
-        --embeddings features/baselines/esm1b_t33_650M_UR50S_ara.pkl \
-        --exp_name example_mlp_deeparappi
+        --model configs/models/degree_debiased_ppi.yaml \
+        --embeddings features/plm/esm2_650m_ara_pooled.pkl features/plm/prostt5_ara_pooled.pkl \
+        --rice_embeddings features/plm/esm2_650m_rice_pooled.pkl features/plm/prostt5_rice_pooled.pkl \
+        --exp_name degree_debiased_esm2_prostt5_deeparappi
 """
 
 import argparse
+import math
 import os
-import pickle
 import random
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import yaml
 from sklearn.metrics import average_precision_score
 from sklearn.model_selection import StratifiedShuffleSplit
@@ -36,13 +45,25 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from models import build_model, list_models  # noqa: E402
-from utils.data import PairEmbeddingDataset, load_dataset_suite  # noqa: E402
+from utils.data import (  # noqa: E402
+    MultiFeaturePairDataset,
+    PairEmbeddingDataset,
+    load_dataset_suite,
+    merge_multi_embeddings,
+)
+from utils.losses import build_loss  # noqa: E402
 from utils.metrics import compute_metrics  # noqa: E402
 from utils.runs import (  # noqa: E402
     create_run_dir,
     save_config,
     save_metrics,
     save_predictions,
+)
+from utils.splits import (  # noqa: E402
+    compute_degree_shortcut_spearman,
+    compute_training_degree_stats,
+    make_protein_disjoint_folds,
+    make_protein_disjoint_split,
 )
 
 
@@ -54,17 +75,16 @@ def seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def load_embedding_dict(pkl_path: str) -> Dict[str, torch.Tensor]:
-    with open(pkl_path, "rb") as f:
-        raw = pickle.load(f)
-    return {
-        k: (
-            v.detach().cpu().float()
-            if torch.is_tensor(v)
-            else torch.as_tensor(v, dtype=torch.float32)
-        )
-        for k, v in raw.items()
-    }
+def _flatten_path_args(raw_args: Optional[Sequence[str]]) -> List[str]:
+    if not raw_args:
+        return []
+    paths: List[str] = []
+    for item in raw_args:
+        for part in str(item).split(","):
+            part = part.strip()
+            if part:
+                paths.append(part)
+    return paths
 
 
 def filter_covered_pairs(
@@ -83,8 +103,14 @@ def filter_covered_pairs(
     return kept
 
 
+def _safe_auprc(y_true: np.ndarray, scores: np.ndarray) -> Optional[float]:
+    if len(y_true) == 0 or len(np.unique(y_true)) < 2:
+        return None
+    return float(average_precision_score(y_true, scores))
+
+
 @torch.no_grad()
-def predict_pairs(
+def predict_logits(
     model: nn.Module,
     pairs: List[Tuple[str, str, int]],
     embedding_dict: Dict[str, torch.Tensor],
@@ -95,18 +121,271 @@ def predict_pairs(
     model.eval()
     ds = PairEmbeddingDataset(pairs, embedding_dict, random_swap=False)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
-    scores = []
+    out_logits = []
     for x_a, x_b, _ in loader:
         x_a = x_a.to(device)
         x_b = x_b.to(device)
-        p_ab = model.predict_proba(x_a, x_b)
+        l_ab = model(x_a, x_b).reshape(-1)
         if symmetric:
-            p_ba = model.predict_proba(x_b, x_a)
-            prob = 0.5 * (p_ab + p_ba)
+            l_ba = model(x_b, x_a).reshape(-1)
+            logits = 0.5 * (l_ab + l_ba)
         else:
-            prob = p_ab
-        scores.append(prob.detach().cpu().numpy().reshape(-1))
-    return np.concatenate(scores, axis=0) if scores else np.array([], dtype=np.float32)
+            logits = l_ab
+        out_logits.append(logits.detach().cpu().float().numpy())
+    return (
+        np.concatenate(out_logits, axis=0)
+        if out_logits
+        else np.array([], dtype=np.float32)
+    )
+
+
+def logits_to_proba(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
+    scaled = np.clip(logits / max(1e-4, float(temperature)), -50.0, 50.0)
+    return (1.0 / (1.0 + np.exp(-scaled))).astype(np.float32)
+
+
+def fit_temperature(val_logits: np.ndarray, val_labels: np.ndarray) -> float:
+    """Fit scalar post-hoc temperature scaling strictly on C1 validation logits."""
+    if len(val_logits) < 10 or len(np.unique(val_labels)) < 2:
+        return 1.0
+    logits_t = torch.as_tensor(val_logits, dtype=torch.float32)
+    labels_t = torch.as_tensor(val_labels, dtype=torch.float32)
+    log_temp = nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.LBFGS([log_temp], lr=0.1, max_iter=50)
+
+    def _closure():
+        optimizer.zero_grad()
+        temp = torch.exp(log_temp).clamp(0.05, 10.0)
+        loss = F.binary_cross_entropy_with_logits(logits_t / temp, labels_t)
+        loss.backward()
+        return loss
+
+    optimizer.step(_closure)
+    return float(torch.exp(log_temp).clamp(0.05, 10.0).item())
+
+
+def _resolve_model_kwargs(
+    raw_kwargs: Dict[str, Any],
+    total_embed_dim: int,
+    modality_dims: List[int],
+) -> Dict[str, Any]:
+    resolved = dict(raw_kwargs)
+    if str(resolved.get("embed_dim", "")).lower() == "auto":
+        resolved["embed_dim"] = int(total_embed_dim)
+    if str(resolved.get("modality_dims", "")).lower() == "auto":
+        resolved["modality_dims"] = list(modality_dims)
+    return resolved
+
+
+def _build_internal_splits(
+    c1_all: List[Tuple[str, str, int]],
+    val_split_mode: str,
+    val_fraction: float,
+    n_folds: int,
+    seed: int,
+) -> List[Dict[str, Any]]:
+    """Build 1 or K strictly C1-internal train/val splits."""
+    mode = val_split_mode.lower()
+    if mode == "protein_disjoint":
+        if n_folds > 1:
+            raw_folds = make_protein_disjoint_folds(c1_all, n_folds=n_folds, seed=seed)
+        else:
+            raw_folds = [
+                make_protein_disjoint_split(
+                    c1_all, val_protein_fraction=val_fraction, seed=seed
+                )
+            ]
+        # Validate that each fold actually has usable validation positives/negatives
+        usable = []
+        for fold in raw_folds:
+            val_combined = fold["val_c2_pairs"] + fold["val_c3_pairs"]
+            y_val = np.array([lbl for _, _, lbl in val_combined])
+            if len(fold["train_pairs"]) >= 2 and len(np.unique(y_val)) == 2:
+                usable.append(fold)
+        if len(usable) == len(raw_folds):
+            return usable
+        print(
+            "  WARNING: protein_disjoint split lacked both classes in val (tiny dataset); "
+            "falling back to stratified random_pair split."
+        )
+
+    c1_labels = np.array([lbl for _, _, lbl in c1_all])
+    sss = StratifiedShuffleSplit(
+        n_splits=max(1, n_folds), test_size=val_fraction, random_state=seed
+    )
+    folds = []
+    for train_idx, val_idx in sss.split(np.zeros(len(c1_labels)), c1_labels):
+        folds.append(
+            {
+                "train_pairs": [c1_all[i] for i in train_idx],
+                "val_c2_pairs": [c1_all[i] for i in val_idx],
+                "val_c3_pairs": [],
+            }
+        )
+    return folds
+
+
+def _make_lr_scheduler(
+    optimizer: torch.optim.Optimizer, epochs: int, warmup_epochs: int
+):
+    if warmup_epochs <= 0 and epochs <= 1:
+        return None
+
+    def lr_lambda(ep_idx: int) -> float:
+        if warmup_epochs > 0 and ep_idx < warmup_epochs:
+            return float(ep_idx + 1) / float(max(1, warmup_epochs))
+        denom = max(1, epochs - warmup_epochs)
+        progress = float(ep_idx - warmup_epochs) / float(denom)
+        return max(0.05, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def train_single_fold(
+    fold_idx: int,
+    fold: Dict[str, Any],
+    emb_dict: Dict[str, torch.Tensor],
+    modality_dims: List[int],
+    model_name: str,
+    model_kwargs: Dict[str, Any],
+    train_cfg: Dict[str, Any],
+    device: torch.device,
+) -> Tuple[nn.Module, float, Dict[str, float]]:
+    epochs = int(train_cfg["epochs"])
+    batch_size = int(train_cfg["batch_size"])
+    lr = float(train_cfg["lr"])
+    weight_decay = float(train_cfg["weight_decay"])
+    patience = int(train_cfg["patience"])
+    warmup_epochs = int(train_cfg["warmup_epochs"])
+    grad_clip = float(train_cfg["grad_clip"])
+    symmetric_eval = bool(train_cfg["symmetric_eval"])
+    modality_dropout = float(train_cfg["modality_dropout"])
+    calibrate_temp = bool(train_cfg["calibrate_temperature"])
+    amp_dtype_str = str(train_cfg.get("amp_dtype", "fp32")).lower()
+    use_amp = device.type == "cuda" and amp_dtype_str in ("bf16", "fp16")
+    amp_dtype = torch.bfloat16 if amp_dtype_str == "bf16" else torch.float16
+
+    train_pairs = fold["train_pairs"]
+    val_c2_pairs = fold["val_c2_pairs"]
+    val_c3_pairs = fold["val_c3_pairs"]
+    val_all_pairs = val_c2_pairs + val_c3_pairs
+
+    print(
+        f"[Fold {fold_idx}] train={len(train_pairs):,} | "
+        f"val_c2={len(val_c2_pairs):,} | val_c3={len(val_c3_pairs):,}"
+    )
+
+    train_ds = MultiFeaturePairDataset(
+        train_pairs,
+        emb_dict,
+        modality_dims=modality_dims,
+        random_swap=True,
+        modality_dropout=modality_dropout,
+    )
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+    )
+
+    model = build_model(model_name, **model_kwargs).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = _make_lr_scheduler(optimizer, epochs, warmup_epochs)
+    criterion = build_loss(train_cfg.get("loss"))
+
+    best_val_score = -1.0
+    best_state = None
+    best_val_diag: Dict[str, float] = {}
+    no_improve = 0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        running_loss = 0.0
+        for x_a, x_b, y in train_loader:
+            x_a = x_a.to(device)
+            x_b = x_b.to(device)
+            y = y.to(device).float()
+
+            optimizer.zero_grad()
+            if use_amp:
+                with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+                    out = model.forward_with_aux(x_a, x_b)
+                    loss = criterion(out, y)
+            else:
+                out = model.forward_with_aux(x_a, x_b)
+                loss = criterion(out, y)
+
+            loss.backward()
+            if grad_clip > 0.0:
+                nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
+            optimizer.step()
+            running_loss += float(loss.item()) * len(y)
+
+        if scheduler is not None:
+            scheduler.step()
+
+        c2_logits = predict_logits(
+            model, val_c2_pairs, emb_dict, device, symmetric=symmetric_eval
+        )
+        c2_y = np.array([lbl for _, _, lbl in val_c2_pairs], dtype=int)
+        c2_auprc = _safe_auprc(c2_y, logits_to_proba(c2_logits))
+
+        c3_logits = predict_logits(
+            model, val_c3_pairs, emb_dict, device, symmetric=symmetric_eval
+        )
+        c3_y = np.array([lbl for _, _, lbl in val_c3_pairs], dtype=int)
+        c3_auprc = _safe_auprc(c3_y, logits_to_proba(c3_logits))
+
+        if c2_auprc is not None and c3_auprc is not None:
+            val_score = 0.5 * c2_auprc + 0.5 * c3_auprc
+        elif c2_auprc is not None:
+            val_score = c2_auprc
+        elif c3_auprc is not None:
+            val_score = c3_auprc
+        else:
+            all_logits = np.concatenate([c2_logits, c3_logits], axis=0)
+            all_y = np.concatenate([c2_y, c3_y], axis=0)
+            val_score = _safe_auprc(all_y, logits_to_proba(all_logits)) or 0.0
+
+        if val_score > best_val_score:
+            best_val_score = val_score
+            best_state = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
+            best_val_diag = {
+                "val_selection_auprc": float(val_score),
+                "val_c2_auprc": float(c2_auprc) if c2_auprc is not None else float("nan"),
+                "val_c3_auprc": float(c3_auprc) if c3_auprc is not None else float("nan"),
+                "best_epoch": float(epoch),
+            }
+            no_improve = 0
+        else:
+            no_improve += 1
+
+        c3_str = f" | Val C3: {c3_auprc:.4f}" if c3_auprc is not None else ""
+        c2_str = f" | Val C2: {c2_auprc:.4f}" if c2_auprc is not None else ""
+        print(
+            f"  Epoch {epoch:02d}/{epochs:02d} | Loss: {running_loss / max(1, len(train_pairs)):.5f}"
+            f"{c2_str}{c3_str} | Sel: {val_score:.4f} (Best: {best_val_score:.4f})"
+        )
+        if patience > 0 and no_improve >= patience:
+            print(f"  Early stopping at epoch {epoch} (patience={patience})")
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    temperature = 1.0
+    if calibrate_temp and val_all_pairs:
+        val_logits = predict_logits(
+            model, val_all_pairs, emb_dict, device, symmetric=symmetric_eval
+        )
+        val_y = np.array([lbl for _, _, lbl in val_all_pairs], dtype=int)
+        temperature = fit_temperature(val_logits, val_y)
+        print(f"  [Fold {fold_idx}] Calibrated post-hoc temperature T = {temperature:.4f}")
+    best_val_diag["temperature"] = float(temperature)
+    return model, temperature, best_val_diag
 
 
 def main() -> None:
@@ -115,11 +394,23 @@ def main() -> None:
     )
     parser.add_argument("--dataset", required=True, help="Dataset YAML config or suite name")
     parser.add_argument("--model", required=True, help="Model YAML config path")
-    parser.add_argument("--embeddings", required=True, help="Path to protein embeddings .pkl")
+    parser.add_argument(
+        "--embeddings",
+        required=True,
+        nargs="+",
+        help="One or more protein embedding .pkl paths (space or comma separated)",
+    )
     parser.add_argument(
         "--rice_embeddings",
         default=None,
-        help="Optional Rice embeddings .pkl merged for rice_test evaluation",
+        nargs="+",
+        help="Optional Rice embedding .pkl paths aligned 1-to-1 with --embeddings",
+    )
+    parser.add_argument(
+        "--stats",
+        default=None,
+        nargs="+",
+        help="Optional stat keys for dict-valued .pkl caches (e.g., mean max)",
     )
     parser.add_argument("--exp_name", required=True, help="Experiment name under runs/")
     parser.add_argument("--output_root", default="runs", help="Base directory for runs")
@@ -127,6 +418,13 @@ def main() -> None:
     parser.add_argument("--batch_size", type=int, default=None, help="Override config batch_size")
     parser.add_argument("--lr", type=float, default=None, help="Override config lr")
     parser.add_argument("--seed", type=int, default=None, help="Override config seed")
+    parser.add_argument(
+        "--val_split_mode",
+        default=None,
+        choices=["protein_disjoint", "random_pair"],
+        help="Override config val_split_mode",
+    )
+    parser.add_argument("--n_folds", type=int, default=None, help="Override config n_folds")
     parser.add_argument("--gpu_id", type=int, default=0, help="CUDA device ID")
     args = parser.parse_args()
 
@@ -142,130 +440,147 @@ def main() -> None:
         train_cfg["lr"] = args.lr
     if args.seed is not None:
         train_cfg["seed"] = args.seed
+    if args.val_split_mode is not None:
+        train_cfg["val_split_mode"] = args.val_split_mode
+    if args.n_folds is not None:
+        train_cfg["n_folds"] = args.n_folds
 
-    epochs = int(train_cfg.get("epochs", 40))
-    batch_size = int(train_cfg.get("batch_size", 256))
-    lr = float(train_cfg.get("lr", 1e-3))
-    weight_decay = float(train_cfg.get("weight_decay", 1e-4))
-    val_fraction = float(train_cfg.get("val_fraction", 0.10))
-    patience = int(train_cfg.get("patience", 10))
-    seed = int(train_cfg.get("seed", 42))
-    symmetric_eval = bool(train_cfg.get("symmetric_eval", True))
+    resolved_train = {
+        "epochs": int(train_cfg.get("epochs", 40)),
+        "batch_size": int(train_cfg.get("batch_size", 256)),
+        "lr": float(train_cfg.get("lr", 1e-3)),
+        "weight_decay": float(train_cfg.get("weight_decay", 1e-4)),
+        "warmup_epochs": int(train_cfg.get("warmup_epochs", 0)),
+        "grad_clip": float(train_cfg.get("grad_clip", 1.0)),
+        "val_split_mode": str(train_cfg.get("val_split_mode", "random_pair")),
+        "val_fraction": float(train_cfg.get("val_fraction", 0.10)),
+        "n_folds": int(train_cfg.get("n_folds", 1)),
+        "patience": int(train_cfg.get("patience", 10)),
+        "seed": int(train_cfg.get("seed", 42)),
+        "symmetric_eval": bool(train_cfg.get("symmetric_eval", True)),
+        "modality_dropout": float(train_cfg.get("modality_dropout", 0.0)),
+        "calibrate_temperature": bool(train_cfg.get("calibrate_temperature", False)),
+        "amp_dtype": str(train_cfg.get("amp_dtype", "fp32")),
+        "loss": train_cfg.get("loss", "bce"),
+        "embedding_stats": args.stats or train_cfg.get("embedding_stats"),
+    }
 
-    seed_everything(seed)
+    seed_everything(resolved_train["seed"])
     device = torch.device(f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu")
+
+    emb_paths = _flatten_path_args(args.embeddings)
+    rice_emb_paths = _flatten_path_args(args.rice_embeddings)
+
+    print(f"=== PlantPPI Training: {args.exp_name} (device={device}) ===")
+    emb_dict, modality_dims = merge_multi_embeddings(
+        emb_paths,
+        rice_emb_paths=rice_emb_paths if rice_emb_paths else None,
+        stats=resolved_train["embedding_stats"],
+    )
+    total_embed_dim = int(sum(modality_dims))
+    print(
+        f"Loaded {len(emb_dict):,} protein embeddings | "
+        f"modality_dims={modality_dims} (total={total_embed_dim})"
+    )
+
+    model_name = model_cfg["model"]["name"]
+    model_kwargs = _resolve_model_kwargs(
+        model_cfg["model"].get("kwargs", {}),
+        total_embed_dim=total_embed_dim,
+        modality_dims=modality_dims,
+    )
 
     run_dir = create_run_dir(args.exp_name, base_dir=args.output_root)
     resolved_cfg = {
         "exp_name": args.exp_name,
         "dataset": args.dataset,
-        "embeddings": args.embeddings,
-        "rice_embeddings": args.rice_embeddings,
-        "model": model_cfg["model"],
-        "training": {
-            "epochs": epochs,
-            "batch_size": batch_size,
-            "lr": lr,
-            "weight_decay": weight_decay,
-            "val_fraction": val_fraction,
-            "patience": patience,
-            "seed": seed,
-            "symmetric_eval": symmetric_eval,
-        },
+        "embeddings": emb_paths,
+        "rice_embeddings": rice_emb_paths,
+        "modality_dims": modality_dims,
+        "model": {"name": model_name, "kwargs": model_kwargs},
+        "training": resolved_train,
     }
     save_config(run_dir, resolved_cfg)
 
-    print(f"=== PlantPPI Training: {args.exp_name} (device={device}) ===")
-    emb_dict = load_embedding_dict(args.embeddings)
-    if args.rice_embeddings and os.path.exists(args.rice_embeddings):
-        emb_dict.update(load_embedding_dict(args.rice_embeddings))
-    print(f"Loaded {len(emb_dict):,} protein embeddings")
-
     splits = load_dataset_suite(args.dataset)
     c1_all = filter_covered_pairs(splits["c1_train"], emb_dict, "c1_train")
+    c1_degree_stats = compute_training_degree_stats(c1_all)
 
-    c1_labels = np.array([lbl for _, _, lbl in c1_all])
-    sss = StratifiedShuffleSplit(n_splits=1, test_size=val_fraction, random_state=seed)
-    train_idx, val_idx = next(sss.split(np.zeros(len(c1_labels)), c1_labels))
-    train_pairs = [c1_all[i] for i in train_idx]
-    val_pairs = [c1_all[i] for i in val_idx]
-    print(f"Split c1_train -> {len(train_pairs):,} train / {len(val_pairs):,} val")
-
-    train_loader = DataLoader(
-        PairEmbeddingDataset(train_pairs, emb_dict, random_swap=True),
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=0,
+    folds = _build_internal_splits(
+        c1_all,
+        val_split_mode=resolved_train["val_split_mode"],
+        val_fraction=resolved_train["val_fraction"],
+        n_folds=resolved_train["n_folds"],
+        seed=resolved_train["seed"],
     )
 
-    model_name = model_cfg["model"]["name"]
-    model_kwargs = model_cfg["model"].get("kwargs", {})
-    model = build_model(model_name, **model_kwargs).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    criterion = nn.BCEWithLogitsLoss()
-
-    best_val_auprc = -1.0
-    best_state = None
-    no_improve = 0
-
-    for epoch in range(1, epochs + 1):
-        model.train()
-        running_loss = 0.0
-        for x_a, x_b, y in train_loader:
-            x_a = x_a.to(device)
-            x_b = x_b.to(device)
-            y = y.to(device).float()
-
-            logits = model(x_a, x_b).reshape(-1)
-            loss = criterion(logits, y)
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            running_loss += loss.item() * len(y)
-
-        val_scores = predict_pairs(
-            model, val_pairs, emb_dict, device, symmetric=symmetric_eval
+    trained_models: List[Tuple[nn.Module, float]] = []
+    fold_diagnostics: List[Dict[str, float]] = []
+    for f_idx, fold in enumerate(folds):
+        seed_everything(resolved_train["seed"] + f_idx)
+        model, temp, diag = train_single_fold(
+            fold_idx=f_idx,
+            fold=fold,
+            emb_dict=emb_dict,
+            modality_dims=modality_dims,
+            model_name=model_name,
+            model_kwargs=model_kwargs,
+            train_cfg=resolved_train,
+            device=device,
         )
-        val_y = np.array([lbl for _, _, lbl in val_pairs])
-        val_auprc = float(average_precision_score(val_y, val_scores))
-
-        if val_auprc > best_val_auprc:
-            best_val_auprc = val_auprc
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-            no_improve = 0
+        trained_models.append((model, temp))
+        fold_diagnostics.append(diag)
+        if len(folds) == 1:
+            ckpt_path = Path(run_dir) / "best_model.pt"
         else:
-            no_improve += 1
+            ckpt_path = Path(run_dir) / f"best_model_fold{f_idx}.pt"
+        torch.save(model.state_dict(), ckpt_path)
+        print(f"Saved checkpoint to {ckpt_path}")
 
-        print(
-            f"Epoch {epoch:02d}/{epochs:02d} | Loss: {running_loss / max(1, len(train_pairs)):.5f} "
-            f"| Val AUPRC: {val_auprc:.4f} (Best: {best_val_auprc:.4f})"
-        )
-        if patience > 0 and no_improve >= patience:
-            print(f"Early stopping at epoch {epoch} (patience={patience})")
-            break
-
-    if best_state is not None:
-        model.load_state_dict(best_state)
-
-    ckpt_path = Path(run_dir) / "best_model.pt"
-    torch.save(model.state_dict(), ckpt_path)
-    print(f"Saved best checkpoint to {ckpt_path}")
-
-    metrics_by_split = {}
+    metrics_by_split: Dict[str, Dict[str, Any]] = {}
     for split_name, raw_pairs in splits.items():
         covered = filter_covered_pairs(raw_pairs, emb_dict, split_name)
         if not covered:
             print(f"[SKIP] {split_name}: no covered pairs available")
             continue
-        scores = predict_pairs(
-            model, covered, emb_dict, device, symmetric=symmetric_eval
-        )
+
+        fold_probs = []
+        for model, temp in trained_models:
+            logits = predict_logits(
+                model,
+                covered,
+                emb_dict,
+                device,
+                symmetric=resolved_train["symmetric_eval"],
+            )
+            fold_probs.append(logits_to_proba(logits, temperature=temp))
+        scores = np.mean(fold_probs, axis=0)
+
         y_true = np.array([lbl for _, _, lbl in covered])
         save_predictions(run_dir, split_name, covered, scores)
         m = compute_metrics(y_true, scores)
+
+        if split_name in ("c2_test", "c1_train"):
+            deg_diag = compute_degree_shortcut_spearman(covered, scores, c1_degree_stats)
+            m.update(deg_diag)
+
+        if split_name == "c1_train":
+            m["val_selection_auprc_mean"] = float(
+                np.nanmean([d["val_selection_auprc"] for d in fold_diagnostics])
+            )
+            m["temperature_mean"] = float(
+                np.mean([d["temperature"] for d in fold_diagnostics])
+            )
+
         metrics_by_split[split_name] = m
+        deg_note = (
+            f" | DegRho(pos): {m['degree_spearman_pos']:.3f}"
+            if "degree_spearman_pos" in m and not math.isnan(m["degree_spearman_pos"])
+            else ""
+        )
         print(
-            f"  {split_name:<10} | AUPRC: {m['AUPRC']:.4f} | AUROC: {m['AUROC']:.4f} | F1: {m['F1_Score']:.4f}"
+            f"  {split_name:<10} | AUPRC: {m['AUPRC']:.4f} | AUROC: {m['AUROC']:.4f} "
+            f"| F1: {m['F1_Score']:.4f}{deg_note}"
         )
 
     save_metrics(run_dir, metrics_by_split)
