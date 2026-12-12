@@ -4,7 +4,7 @@
 # NSCC ASPIRE 2A (NVIDIA A100 40GB)
 #
 # Runs:
-#   1. Backbone ablations (ESM-2 650M, ProstT5, Fused ESM-2 + ProstT5)
+#   1. Backbone ablations (ESM-2 650M, ProstT5, ESM-C 600M, 2-way & 3-way fusions)
 #   2. Multi-PLM Spectral Bilinear vs. Node-Degree Disentangled PPI
 #   3. Both DeepAraPPI (C1/C2/C3/Rice) and ESMAraPPI (C1/C2/C3)
 #   4. Consolidated Pareto summary via `scripts/compare_runs.py`
@@ -39,6 +39,8 @@ ESM2_ARA="${PLM_DIR}/esm2_650m_ara_pooled.pkl"
 ESM2_RICE="${PLM_DIR}/esm2_650m_rice_pooled.pkl"
 PROST_ARA="${PLM_DIR}/prostt5_ara_pooled.pkl"
 PROST_RICE="${PLM_DIR}/prostt5_rice_pooled.pkl"
+ESMC_ARA="${PLM_DIR}/esmc_600m_ara_pooled.pkl"
+ESMC_RICE="${PLM_DIR}/esmc_600m_rice_pooled.pkl"
 
 run_exp() {
     local suite_cfg="$1"
@@ -50,22 +52,32 @@ run_exp() {
     echo "------------------------------------------------------------------"
     echo "Running: $exp_name"
     echo "------------------------------------------------------------------"
-    python -u scripts/train.py \
-        --dataset "$suite_cfg" \
-        --model "$model_cfg" \
-        --embeddings "$ara_embs" \
-        --rice_embeddings "$rice_embs" \
-        --stats mean max \
-        --exp_name "$exp_name" \
+    local cmd=(
+        python -u scripts/train.py
+        --dataset "$suite_cfg"
+        --model "$model_cfg"
+        --embeddings "$ara_embs"
+        --stats mean max
+        --exp_name "$exp_name"
         --gpu_id 0
+    )
+    if [ -n "$rice_embs" ]; then
+        cmd+=(--rice_embeddings "$rice_embs")
+    fi
+    "${cmd[@]}"
 }
 
-# --- DeepAraPPI Suite (C1 -> C2, C3, Rice) ---
+# --- DeepAraPPI & ESMAraPPI Suites ---
 if [ -f "$ESM2_ARA" ]; then
     run_exp configs/datasets/deeparappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
         p1_spectral_esm2_deeparappi "$ESM2_ARA" "$ESM2_RICE"
     run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
         p1_debiased_esm2_deeparappi "$ESM2_ARA" "$ESM2_RICE"
+
+    run_exp configs/datasets/esmarappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esm2_esmarappi "$ESM2_ARA" ""
+    run_exp configs/datasets/esmarappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esm2_esmarappi "$ESM2_ARA" ""
 fi
 
 if [ -f "$PROST_ARA" ]; then
@@ -73,6 +85,24 @@ if [ -f "$PROST_ARA" ]; then
         p1_spectral_prostt5_deeparappi "$PROST_ARA" "$PROST_RICE"
     run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
         p1_debiased_prostt5_deeparappi "$PROST_ARA" "$PROST_RICE"
+
+    run_exp configs/datasets/esmarappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_prostt5_esmarappi "$PROST_ARA" ""
+    run_exp configs/datasets/esmarappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_prostt5_esmarappi "$PROST_ARA" ""
+fi
+
+if [ -f "$ESMC_ARA" ]; then
+    run_exp configs/datasets/deeparappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esmc_deeparappi "$ESMC_ARA" "$ESMC_RICE"
+    run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esmc_deeparappi "$ESMC_ARA" "$ESMC_RICE"
+
+    # Solo ESM-C on ESMAraPPI
+    run_exp configs/datasets/esmarappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esmc_esmarappi "$ESMC_ARA" ""
+    run_exp configs/datasets/esmarappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esmc_esmarappi "$ESMC_ARA" ""
 fi
 
 if [ -f "$ESM2_ARA" ] && [ -f "$PROST_ARA" ]; then
@@ -81,11 +111,34 @@ if [ -f "$ESM2_ARA" ] && [ -f "$PROST_ARA" ]; then
     run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
         p1_debiased_esm2_prostt5_deeparappi "${ESM2_ARA},${PROST_ARA}" "${ESM2_RICE},${PROST_RICE}"
 
-    # --- ESMAraPPI Suite (C1 -> C2, C3) ---
     run_exp configs/datasets/esmarappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
         p1_spectral_esm2_prostt5_esmarappi "${ESM2_ARA},${PROST_ARA}" ""
     run_exp configs/datasets/esmarappi.yaml configs/models/degree_debiased_ppi.yaml \
         p1_debiased_esm2_prostt5_esmarappi "${ESM2_ARA},${PROST_ARA}" ""
+fi
+
+if [ -f "$ESMC_ARA" ] && [ -f "$PROST_ARA" ]; then
+    run_exp configs/datasets/deeparappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esmc_prostt5_deeparappi "${ESMC_ARA},${PROST_ARA}" "${ESMC_RICE},${PROST_RICE}"
+    run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esmc_prostt5_deeparappi "${ESMC_ARA},${PROST_ARA}" "${ESMC_RICE},${PROST_RICE}"
+
+    run_exp configs/datasets/esmarappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_esmc_prostt5_esmarappi "${ESMC_ARA},${PROST_ARA}" ""
+    run_exp configs/datasets/esmarappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_esmc_prostt5_esmarappi "${ESMC_ARA},${PROST_ARA}" ""
+fi
+
+if [ -f "$ESM2_ARA" ] && [ -f "$PROST_ARA" ] && [ -f "$ESMC_ARA" ]; then
+    run_exp configs/datasets/deeparappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_all3_deeparappi "${ESM2_ARA},${PROST_ARA},${ESMC_ARA}" "${ESM2_RICE},${PROST_RICE},${ESMC_RICE}"
+    run_exp configs/datasets/deeparappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_all3_deeparappi "${ESM2_ARA},${PROST_ARA},${ESMC_ARA}" "${ESM2_RICE},${PROST_RICE},${ESMC_RICE}"
+
+    run_exp configs/datasets/esmarappi.yaml configs/models/multi_plm_spectral_bilinear.yaml \
+        p1_spectral_all3_esmarappi "${ESM2_ARA},${PROST_ARA},${ESMC_ARA}" ""
+    run_exp configs/datasets/esmarappi.yaml configs/models/degree_debiased_ppi.yaml \
+        p1_debiased_all3_esmarappi "${ESM2_ARA},${PROST_ARA},${ESMC_ARA}" ""
 fi
 
 echo "=== Generating Consolidated Phase 1 Pareto Leaderboard ==="
