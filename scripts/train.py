@@ -7,19 +7,13 @@ ESMAraPPI using a YAML dataset config and YAML model config, saving all
 artifacts cleanly to `runs/<exp_name>/`.
 
 Supports:
-  - Single or multi-PLM pooled `.pkl` caches (including multi-stat `{mean, max, std}` dicts)
+  - Tier 1: Single or multi-PLM pooled `.pkl` caches (`--embeddings`, `--rice_embeddings`)
+  - Tier 2: Single or multi-PLM residue/segment `.h5` caches (`--residue_h5`, `--rice_residue_h5`)
   - Protein-disjoint C2/C3-proxy internal validation & K-fold CV exclusively inside `c1_train`
-  - Pluggable imbalanced/debiased loss functions (`utils/losses.py`)
-  - Optional post-hoc temperature scaling fitted strictly on C1 validation logits
+  - Pluggable imbalanced/debiased/auxiliary loss functions (`utils/losses.py`)
+  - Automatic SNGP Laplace precision/covariance fitting (`fit_gp_covariance`) on best weights
+  - Post-hoc Platt calibration (`logit / T + b`) fitted strictly on C1 validation logits
   - Node-degree shortcutting diagnostic (Spearman rho on C2 test scores vs. C1 train degree)
-
-Example:
-    python scripts/train.py \
-        --dataset configs/datasets/deeparappi.yaml \
-        --model configs/models/degree_debiased_ppi.yaml \
-        --embeddings features/plm/esm2_650m_ara_pooled.pkl features/plm/prostt5_ara_pooled.pkl \
-        --rice_embeddings features/plm/esm2_650m_rice_pooled.pkl features/plm/prostt5_rice_pooled.pkl \
-        --exp_name degree_debiased_esm2_prostt5_deeparappi
 """
 
 import argparse
@@ -48,7 +42,10 @@ from models import build_model, list_models  # noqa: E402
 from utils.data import (  # noqa: E402
     MultiFeaturePairDataset,
     PairEmbeddingDataset,
+    ResidueRAMPairDataset,
+    collate_residue_pairs,
     load_dataset_suite,
+    load_residue_h5_store,
     merge_multi_embeddings,
 )
 from utils.losses import build_loss  # noqa: E402
@@ -89,17 +86,17 @@ def _flatten_path_args(raw_args: Optional[Sequence[str]]) -> List[str]:
 
 def filter_covered_pairs(
     pairs: List[Tuple[str, str, int]],
-    embedding_dict: Dict[str, torch.Tensor],
+    feature_dict: Dict[str, torch.Tensor],
     split_name: str,
 ) -> List[Tuple[str, str, int]]:
     kept = [
         (p1, p2, lbl)
         for p1, p2, lbl in pairs
-        if p1 in embedding_dict and p2 in embedding_dict
+        if p1 in feature_dict and p2 in feature_dict
     ]
     dropped = len(pairs) - len(kept)
     if dropped > 0:
-        print(f"  WARNING: Dropped {dropped} pairs missing embeddings in {split_name}")
+        print(f"  WARNING: Dropped {dropped} pairs missing features in {split_name}")
     return kept
 
 
@@ -109,34 +106,110 @@ def _safe_auprc(y_true: np.ndarray, scores: np.ndarray) -> Optional[float]:
     return float(average_precision_score(y_true, scores))
 
 
+def _build_dataloader(
+    pairs: List[Tuple[str, str, int]],
+    feature_dict: Dict[str, torch.Tensor],
+    input_mode: str,
+    batch_size: int,
+    shuffle: bool,
+    modality_dims: Optional[List[int]] = None,
+    random_swap: bool = False,
+    modality_dropout: float = 0.0,
+) -> DataLoader:
+    if input_mode == "residue":
+        ds = ResidueRAMPairDataset(
+            pairs,
+            feature_dict,
+            modality_dims=modality_dims,
+            random_swap=random_swap,
+            modality_dropout=modality_dropout,
+        )
+        return DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            num_workers=0,
+            collate_fn=collate_residue_pairs,
+        )
+
+    if random_swap or modality_dropout > 0.0:
+        ds = MultiFeaturePairDataset(
+            pairs,
+            feature_dict,
+            modality_dims=modality_dims,
+            random_swap=random_swap,
+            modality_dropout=modality_dropout,
+        )
+    else:
+        ds = PairEmbeddingDataset(pairs, feature_dict, random_swap=False)
+    return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, num_workers=0)
+
+
 @torch.no_grad()
 def predict_logits(
     model: nn.Module,
     pairs: List[Tuple[str, str, int]],
-    embedding_dict: Dict[str, torch.Tensor],
+    feature_dict: Dict[str, torch.Tensor],
     device: torch.device,
-    batch_size: int = 1024,
+    input_mode: str = "pooled",
+    batch_size: int = 512,
     symmetric: bool = True,
-) -> np.ndarray:
+    amp_dtype: Optional[torch.dtype] = None,
+) -> Tuple[np.ndarray, Optional[float]]:
+    """Predict raw logits (and optional mean GP uncertainty variance) for pairs."""
     model.eval()
-    ds = PairEmbeddingDataset(pairs, embedding_dict, random_swap=False)
-    loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=0)
-    out_logits = []
-    for x_a, x_b, _ in loader:
-        x_a = x_a.to(device)
-        x_b = x_b.to(device)
-        l_ab = model(x_a, x_b).reshape(-1)
-        if symmetric:
-            l_ba = model(x_b, x_a).reshape(-1)
-            logits = 0.5 * (l_ab + l_ba)
-        else:
-            logits = l_ab
-        out_logits.append(logits.detach().cpu().float().numpy())
-    return (
-        np.concatenate(out_logits, axis=0)
-        if out_logits
-        else np.array([], dtype=np.float32)
+    if not pairs:
+        return np.array([], dtype=np.float32), None
+
+    eval_bs = min(batch_size, 256) if input_mode == "residue" else batch_size
+    loader = _build_dataloader(
+        pairs,
+        feature_dict,
+        input_mode=input_mode,
+        batch_size=eval_bs,
+        shuffle=False,
     )
+    use_amp = device.type == "cuda" and amp_dtype is not None
+    out_logits = []
+    gp_vars = []
+
+    for batch in loader:
+        if input_mode == "residue":
+            x_a, mask_a, x_b, mask_b, _ = batch
+            x_a, mask_a = x_a.to(device), mask_a.to(device)
+            x_b, mask_b = x_b.to(device), mask_b.to(device)
+            kw_ab = {"mask_a": mask_a, "mask_b": mask_b}
+            kw_ba = {"mask_a": mask_b, "mask_b": mask_a}
+        else:
+            x_a, x_b, _ = batch
+            x_a, x_b = x_a.to(device), x_b.to(device)
+            kw_ab, kw_ba = {}, {}
+
+        if use_amp:
+            with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
+                aux_ab = model.forward_with_aux(x_a, x_b, **kw_ab)
+                l_ab = aux_ab["logits"].reshape(-1)
+                if symmetric:
+                    l_ba = model(x_b, x_a, **kw_ba).reshape(-1)
+                    logits = 0.5 * (l_ab + l_ba)
+                else:
+                    logits = l_ab
+        else:
+            aux_ab = model.forward_with_aux(x_a, x_b, **kw_ab)
+            l_ab = aux_ab["logits"].reshape(-1)
+            if symmetric:
+                l_ba = model(x_b, x_a, **kw_ba).reshape(-1)
+                logits = 0.5 * (l_ab + l_ba)
+            else:
+                logits = l_ab
+
+        out_logits.append(logits.detach().cpu().float().numpy())
+        if isinstance(aux_ab, dict) and "gp_variance" in aux_ab:
+            gp_vars.append(aux_ab["gp_variance"].detach().cpu().float().numpy().reshape(-1))
+
+    all_logits = np.concatenate(out_logits, axis=0)
+    mean_var = float(np.mean(np.concatenate(gp_vars, axis=0))) if gp_vars else None
+    return all_logits, mean_var
 
 
 def logits_to_proba(
@@ -217,7 +290,6 @@ def _build_internal_splits(
                     c1_all, val_protein_fraction=val_fraction, seed=seed
                 )
             ]
-        # Validate that each fold actually has usable validation positives/negatives
         usable = []
         for fold in raw_folds:
             val_combined = fold["val_c2_pairs"] + fold["val_c3_pairs"]
@@ -271,8 +343,9 @@ def _make_lr_scheduler(
 def train_single_fold(
     fold_idx: int,
     fold: Dict[str, Any],
-    emb_dict: Dict[str, torch.Tensor],
+    feature_dict: Dict[str, torch.Tensor],
     modality_dims: List[int],
+    input_mode: str,
     model_name: str,
     model_kwargs: Dict[str, Any],
     train_cfg: Dict[str, Any],
@@ -290,7 +363,11 @@ def train_single_fold(
     calibrate_temp = bool(train_cfg["calibrate_temperature"])
     amp_dtype_str = str(train_cfg.get("amp_dtype", "fp32")).lower()
     use_amp = device.type == "cuda" and amp_dtype_str in ("bf16", "fp16")
-    amp_dtype = torch.bfloat16 if amp_dtype_str == "bf16" else torch.float16
+    amp_dtype = (
+        torch.bfloat16
+        if amp_dtype_str == "bf16"
+        else (torch.float16 if amp_dtype_str == "fp16" else None)
+    )
 
     train_pairs = fold["train_pairs"]
     val_c2_pairs = fold["val_c2_pairs"]
@@ -302,18 +379,15 @@ def train_single_fold(
         f"val_c2={len(val_c2_pairs):,} | val_c3={len(val_c3_pairs):,}"
     )
 
-    train_ds = MultiFeaturePairDataset(
+    train_loader = _build_dataloader(
         train_pairs,
-        emb_dict,
+        feature_dict,
+        input_mode=input_mode,
+        batch_size=batch_size,
+        shuffle=True,
         modality_dims=modality_dims,
         random_swap=True,
         modality_dropout=modality_dropout,
-    )
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=0,
     )
 
     model = build_model(model_name, **model_kwargs).to(device)
@@ -329,18 +403,26 @@ def train_single_fold(
     for epoch in range(1, epochs + 1):
         model.train()
         running_loss = 0.0
-        for x_a, x_b, y in train_loader:
-            x_a = x_a.to(device)
-            x_b = x_b.to(device)
-            y = y.to(device).float()
+        for batch in train_loader:
+            if input_mode == "residue":
+                x_a, mask_a, x_b, mask_b, y = batch
+                x_a, mask_a = x_a.to(device), mask_a.to(device)
+                x_b, mask_b = x_b.to(device), mask_b.to(device)
+                y = y.to(device).float()
+                fwd_kw = {"mask_a": mask_a, "mask_b": mask_b}
+            else:
+                x_a, x_b, y = batch
+                x_a, x_b = x_a.to(device), x_b.to(device)
+                y = y.to(device).float()
+                fwd_kw = {}
 
             optimizer.zero_grad()
-            if use_amp:
+            if use_amp and amp_dtype is not None:
                 with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
-                    out = model.forward_with_aux(x_a, x_b)
+                    out = model.forward_with_aux(x_a, x_b, **fwd_kw)
                     loss = criterion(out, y)
             else:
-                out = model.forward_with_aux(x_a, x_b)
+                out = model.forward_with_aux(x_a, x_b, **fwd_kw)
                 loss = criterion(out, y)
 
             loss.backward()
@@ -352,14 +434,26 @@ def train_single_fold(
         if scheduler is not None:
             scheduler.step()
 
-        c2_logits = predict_logits(
-            model, val_c2_pairs, emb_dict, device, symmetric=symmetric_eval
+        c2_logits, _ = predict_logits(
+            model,
+            val_c2_pairs,
+            feature_dict,
+            device,
+            input_mode=input_mode,
+            symmetric=symmetric_eval,
+            amp_dtype=amp_dtype,
         )
         c2_y = np.array([lbl for _, _, lbl in val_c2_pairs], dtype=int)
         c2_auprc = _safe_auprc(c2_y, logits_to_proba(c2_logits))
 
-        c3_logits = predict_logits(
-            model, val_c3_pairs, emb_dict, device, symmetric=symmetric_eval
+        c3_logits, _ = predict_logits(
+            model,
+            val_c3_pairs,
+            feature_dict,
+            device,
+            input_mode=input_mode,
+            symmetric=symmetric_eval,
+            amp_dtype=amp_dtype,
         )
         c3_y = np.array([lbl for _, _, lbl in val_c3_pairs], dtype=int)
         c3_auprc = _safe_auprc(c3_y, logits_to_proba(c3_logits))
@@ -403,10 +497,28 @@ def train_single_fold(
     if best_state is not None:
         model.load_state_dict(best_state)
 
+    # Fit exact SNGP Laplace precision/covariance on best checkpoint before calibration
+    if hasattr(model, "fit_gp_covariance"):
+        gp_loader = _build_dataloader(
+            train_pairs,
+            feature_dict,
+            input_mode=input_mode,
+            batch_size=min(batch_size, 256),
+            shuffle=False,
+        )
+        model.fit_gp_covariance(gp_loader, device)
+        print(f"  [Fold {fold_idx}] Fitted SNGP Laplace covariance matrix on training fold")
+
     temperature, cal_bias = 1.0, 0.0
     if calibrate_temp and val_all_pairs:
-        val_logits = predict_logits(
-            model, val_all_pairs, emb_dict, device, symmetric=symmetric_eval
+        val_logits, _ = predict_logits(
+            model,
+            val_all_pairs,
+            feature_dict,
+            device,
+            input_mode=input_mode,
+            symmetric=symmetric_eval,
+            amp_dtype=amp_dtype,
         )
         val_y = np.array([lbl for _, _, lbl in val_all_pairs], dtype=int)
         temperature, cal_bias = fit_platt_calibration(val_logits, val_y)
@@ -427,15 +539,33 @@ def main() -> None:
     parser.add_argument("--model", required=True, help="Model YAML config path")
     parser.add_argument(
         "--embeddings",
-        required=True,
+        default=None,
         nargs="+",
-        help="One or more protein embedding .pkl paths (space or comma separated)",
+        help="One or more pooled protein embedding .pkl paths (space or comma separated)",
     )
     parser.add_argument(
         "--rice_embeddings",
         default=None,
         nargs="+",
-        help="Optional Rice embedding .pkl paths aligned 1-to-1 with --embeddings",
+        help="Optional pooled Rice embedding .pkl paths aligned 1-to-1 with --embeddings",
+    )
+    parser.add_argument(
+        "--residue_h5",
+        default=None,
+        nargs="+",
+        help="One or more residue/segment HDF5 caches (space or comma separated)",
+    )
+    parser.add_argument(
+        "--rice_residue_h5",
+        default=None,
+        nargs="+",
+        help="Optional Rice residue/segment HDF5 caches aligned 1-to-1 with --residue_h5",
+    )
+    parser.add_argument(
+        "--max_tokens",
+        type=int,
+        default=None,
+        help="Optional cap on token length loaded from residue HDF5 caches",
     )
     parser.add_argument(
         "--stats",
@@ -459,6 +589,16 @@ def main() -> None:
     parser.add_argument("--gpu_id", type=int, default=0, help="CUDA device ID")
     args = parser.parse_args()
 
+    emb_paths = _flatten_path_args(args.embeddings)
+    rice_emb_paths = _flatten_path_args(args.rice_embeddings)
+    h5_paths = _flatten_path_args(args.residue_h5)
+    rice_h5_paths = _flatten_path_args(args.rice_residue_h5)
+
+    if not emb_paths and not h5_paths:
+        parser.error("Must specify either --embeddings (.pkl) or --residue_h5 (.h5).")
+
+    input_mode = "residue" if h5_paths else "pooled"
+
     with open(args.model, "r", encoding="utf-8") as f:
         model_cfg = yaml.safe_load(f)
 
@@ -478,7 +618,7 @@ def main() -> None:
 
     resolved_train = {
         "epochs": int(train_cfg.get("epochs", 40)),
-        "batch_size": int(train_cfg.get("batch_size", 256)),
+        "batch_size": int(train_cfg.get("batch_size", 128 if input_mode == "residue" else 256)),
         "lr": float(train_cfg.get("lr", 1e-3)),
         "weight_decay": float(train_cfg.get("weight_decay", 1e-4)),
         "warmup_epochs": int(train_cfg.get("warmup_epochs", 0)),
@@ -494,23 +634,36 @@ def main() -> None:
         "amp_dtype": str(train_cfg.get("amp_dtype", "fp32")),
         "loss": train_cfg.get("loss", "bce"),
         "embedding_stats": args.stats or train_cfg.get("embedding_stats"),
+        "max_tokens": args.max_tokens or train_cfg.get("max_tokens"),
     }
 
     seed_everything(resolved_train["seed"])
     device = torch.device(f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu")
 
-    emb_paths = _flatten_path_args(args.embeddings)
-    rice_emb_paths = _flatten_path_args(args.rice_embeddings)
+    print(f"=== PlantPPI Training: {args.exp_name} (mode={input_mode}, device={device}) ===")
+    splits = load_dataset_suite(args.dataset)
 
-    print(f"=== PlantPPI Training: {args.exp_name} (device={device}) ===")
-    emb_dict, modality_dims = merge_multi_embeddings(
-        emb_paths,
-        rice_emb_paths=rice_emb_paths if rice_emb_paths else None,
-        stats=resolved_train["embedding_stats"],
-    )
+    if input_mode == "residue":
+        needed_prots = sorted(
+            {p1 for pairs in splits.values() for p1, _, _ in pairs}
+            | {p2 for pairs in splits.values() for _, p2, _ in pairs}
+        )
+        feature_dict, modality_dims = load_residue_h5_store(
+            h5_paths,
+            rice_h5_paths=rice_h5_paths if rice_h5_paths else None,
+            needed_proteins=needed_prots,
+            max_len=resolved_train["max_tokens"],
+        )
+    else:
+        feature_dict, modality_dims = merge_multi_embeddings(
+            emb_paths,
+            rice_emb_paths=rice_emb_paths if rice_emb_paths else None,
+            stats=resolved_train["embedding_stats"],
+        )
+
     total_embed_dim = int(sum(modality_dims))
     print(
-        f"Loaded {len(emb_dict):,} protein embeddings | "
+        f"Loaded {len(feature_dict):,} protein representations | "
         f"modality_dims={modality_dims} (total={total_embed_dim})"
     )
 
@@ -525,16 +678,18 @@ def main() -> None:
     resolved_cfg = {
         "exp_name": args.exp_name,
         "dataset": args.dataset,
+        "input_mode": input_mode,
         "embeddings": emb_paths,
         "rice_embeddings": rice_emb_paths,
+        "residue_h5": h5_paths,
+        "rice_residue_h5": rice_h5_paths,
         "modality_dims": modality_dims,
         "model": {"name": model_name, "kwargs": model_kwargs},
         "training": resolved_train,
     }
     save_config(run_dir, resolved_cfg)
 
-    splits = load_dataset_suite(args.dataset)
-    c1_all = filter_covered_pairs(splits["c1_train"], emb_dict, "c1_train")
+    c1_all = filter_covered_pairs(splits["c1_train"], feature_dict, "c1_train")
     c1_degree_stats = compute_training_degree_stats(c1_all)
 
     folds = _build_internal_splits(
@@ -545,6 +700,13 @@ def main() -> None:
         seed=resolved_train["seed"],
     )
 
+    amp_dtype_str = resolved_train["amp_dtype"].lower()
+    eval_amp_dtype = (
+        torch.bfloat16
+        if amp_dtype_str == "bf16"
+        else (torch.float16 if amp_dtype_str == "fp16" else None)
+    )
+
     trained_models: List[Tuple[nn.Module, float, float]] = []
     fold_diagnostics: List[Dict[str, float]] = []
     for f_idx, fold in enumerate(folds):
@@ -552,8 +714,9 @@ def main() -> None:
         model, temp, cal_bias, diag = train_single_fold(
             fold_idx=f_idx,
             fold=fold,
-            emb_dict=emb_dict,
+            feature_dict=feature_dict,
             modality_dims=modality_dims,
+            input_mode=input_mode,
             model_name=model_name,
             model_kwargs=model_kwargs,
             train_cfg=resolved_train,
@@ -570,26 +733,34 @@ def main() -> None:
 
     metrics_by_split: Dict[str, Dict[str, Any]] = {}
     for split_name, raw_pairs in splits.items():
-        covered = filter_covered_pairs(raw_pairs, emb_dict, split_name)
+        covered = filter_covered_pairs(raw_pairs, feature_dict, split_name)
         if not covered:
             print(f"[SKIP] {split_name}: no covered pairs available")
             continue
 
         fold_probs = []
+        fold_gp_vars = []
         for model, temp, cal_bias in trained_models:
-            logits = predict_logits(
+            logits, gp_var = predict_logits(
                 model,
                 covered,
-                emb_dict,
+                feature_dict,
                 device,
+                input_mode=input_mode,
                 symmetric=resolved_train["symmetric_eval"],
+                amp_dtype=eval_amp_dtype,
             )
             fold_probs.append(logits_to_proba(logits, temperature=temp, bias=cal_bias))
+            if gp_var is not None:
+                fold_gp_vars.append(gp_var)
         scores = np.mean(fold_probs, axis=0)
 
         y_true = np.array([lbl for _, _, lbl in covered])
         save_predictions(run_dir, split_name, covered, scores)
         m = compute_metrics(y_true, scores)
+
+        if fold_gp_vars:
+            m["gp_variance_mean"] = float(np.mean(fold_gp_vars))
 
         if split_name in ("c2_test", "c1_train"):
             deg_diag = compute_degree_shortcut_spearman(covered, scores, c1_degree_stats)
@@ -612,9 +783,14 @@ def main() -> None:
             if "degree_spearman_pos" in m and not math.isnan(m["degree_spearman_pos"])
             else ""
         )
+        var_note = (
+            f" | GP_Var: {m['gp_variance_mean']:.4f}"
+            if "gp_variance_mean" in m
+            else ""
+        )
         print(
             f"  {split_name:<10} | AUPRC: {m['AUPRC']:.4f} | AUROC: {m['AUROC']:.4f} "
-            f"| F1: {m['F1_Score']:.4f}{deg_note}"
+            f"| F1: {m['F1_Score']:.4f}{deg_note}{var_note}"
         )
 
     save_metrics(run_dir, metrics_by_split)

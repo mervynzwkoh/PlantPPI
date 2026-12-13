@@ -1,0 +1,36 @@
+model:
+  name: tuna_sngp
+  kwargs:
+    embed_dim: auto
+    modality_dims: auto
+    d_model: 256
+    num_heads: 4
+    num_intra_layers: 1
+    num_cross_layers: 1
+    gp_input_dim: 256
+    num_inducing: 1024
+    gp_scale: 2.0
+    ridge_penalty: 1.0
+    mean_field_factor: 0.392699
+    dropout: 0.2
+    use_spectral_norm: true
+
+training:
+  epochs: 40
+  batch_size: 128
+  lr: 0.0004
+  weight_decay: 0.002
+  warmup_epochs: 3
+  grad_clip: 1.0
+  val_split_mode: protein_disjoint
+  val_fraction: 0.18
+  n_folds: 5
+  patience: 10
+  seed: 42
+  symmetric_eval: false
+  modality_dropout: 0.15
+  calibrate_temperature: true
+  amp_dtype: bf16
+  loss:
+    name: bce
+    label_smoothing: 0.02

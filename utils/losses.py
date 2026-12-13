@@ -19,6 +19,14 @@ def _extract_logits(output: Union[torch.Tensor, Dict[str, torch.Tensor]]) -> tor
     return output.reshape(-1)
 
 
+def _add_aux_loss(
+    loss: torch.Tensor, output: Union[torch.Tensor, Dict[str, torch.Tensor]]
+) -> torch.Tensor:
+    if isinstance(output, dict) and output.get("aux_loss") is not None:
+        return loss + output["aux_loss"]
+    return loss
+
+
 class SmoothedBCEWithLogitsLoss(nn.Module):
     """Binary cross-entropy with optional positive class weighting and label smoothing."""
 
@@ -43,7 +51,9 @@ class SmoothedBCEWithLogitsLoss(nn.Module):
             if self.pos_weight_val is not None
             else None
         )
-        return F.binary_cross_entropy_with_logits(logits, y, pos_weight=pw)
+        return _add_aux_loss(
+            F.binary_cross_entropy_with_logits(logits, y, pos_weight=pw), output
+        )
 
 
 class BinaryFocalLoss(nn.Module):
@@ -82,7 +92,7 @@ class BinaryFocalLoss(nn.Module):
                 torch.full_like(y_raw, 1.0 - float(self.alpha)),
             )
             loss = alpha_t * loss
-        return loss.mean()
+        return _add_aux_loss(loss.mean(), output)
 
 
 class AsymmetricFocalLoss(nn.Module):
@@ -123,7 +133,7 @@ class AsymmetricFocalLoss(nn.Module):
             gamma = self.gamma_pos * y + self.gamma_neg * (1.0 - y)
             loss = loss * (1.0 - pt).clamp(min=0.0).pow(gamma)
 
-        return loss.mean()
+        return _add_aux_loss(loss.mean(), output)
 
 
 class BCERankingHybridLoss(nn.Module):
@@ -164,7 +174,7 @@ class BCERankingHybridLoss(nn.Module):
                 rank_loss = F.softplus(self.margin - diff).mean()
                 loss = loss + self.lambda_rank * rank_loss
 
-        return loss
+        return _add_aux_loss(loss, output)
 
 
 class DegreeDebiasedLoss(nn.Module):

@@ -380,6 +380,144 @@ class ResidueHDF5PairDataset:
             self._handles = None
 
 
+def load_residue_h5_store(
+    h5_paths: Sequence[Union[str, Path]],
+    rice_h5_paths: Optional[Sequence[Union[str, Path]]] = None,
+    needed_proteins: Optional[Sequence[str]] = None,
+    max_len: Optional[int] = None,
+) -> Tuple[Dict[str, "torch.Tensor"], List[int]]:
+    """
+    Load one or more residue/segment `.h5` caches into a compact `float16` RAM dict.
+
+    Supports fusing multiple backbones (e.g., `esmc_600m_tok64.h5` + `prostt5_tok64.h5`)
+    along the feature dimension, clipping sequence length to `min(L_i)` if needed.
+    When `rice_h5_paths` is provided, it must align 1-to-1 with `h5_paths`.
+    Returns `(residue_dict, modality_dims)` where each tensor has shape `[L, sum(D)]`
+    in `torch.float16`.
+    """
+    import h5py
+    import torch
+
+    if not h5_paths:
+        raise ValueError("h5_paths must contain at least one HDF5 file.")
+    if rice_h5_paths and len(rice_h5_paths) != len(h5_paths):
+        raise ValueError(
+            f"rice_h5_paths length ({len(rice_h5_paths)}) must match "
+            f"h5_paths length ({len(h5_paths)})."
+        )
+
+    needed_set = set(needed_proteins) if needed_proteins is not None else None
+    per_backbone: List[Dict[str, torch.Tensor]] = []
+    modality_dims: List[int] = []
+
+    for idx, ara_path in enumerate(h5_paths):
+        d: Dict[str, torch.Tensor] = {}
+        files_to_read = [str(ara_path)]
+        if rice_h5_paths and rice_h5_paths[idx] and os.path.exists(str(rice_h5_paths[idx])):
+            files_to_read.append(str(rice_h5_paths[idx]))
+
+        for fp in files_to_read:
+            with h5py.File(fp, "r") as hf:
+                grp = hf["embeddings"] if "embeddings" in hf else hf
+                keys = grp.keys()
+                for key in keys:
+                    if needed_set is not None and key not in needed_set:
+                        continue
+                    if key in d:
+                        continue
+                    arr = grp[key][:]
+                    if max_len is not None and arr.shape[0] > max_len:
+                        arr = arr[:max_len]
+                    d[key] = torch.as_tensor(arr, dtype=torch.float16)
+
+        if not d:
+            raise ValueError(f"Loaded 0 protein embeddings from {files_to_read}")
+        sample = next(iter(d.values()))
+        modality_dims.append(int(sample.shape[-1]))
+        per_backbone.append(d)
+
+    if len(per_backbone) == 1:
+        return per_backbone[0], modality_dims
+
+    common = set(per_backbone[0].keys())
+    for d in per_backbone[1:]:
+        common &= set(d.keys())
+
+    merged: Dict[str, torch.Tensor] = {}
+    for prot in common:
+        tensors = [d[prot] for d in per_backbone]
+        min_l = min(t.shape[0] for t in tensors)
+        merged[prot] = torch.cat([t[:min_l] for t in tensors], dim=-1)
+    return merged, modality_dims
+
+
+class ResidueRAMPairDataset:
+    """Fast in-RAM dataset for `[L, D]` float16 residue/segment token tensors."""
+
+    def __init__(
+        self,
+        pairs: List[Tuple[str, str, int]],
+        residue_dict: Dict[str, "torch.Tensor"],
+        modality_dims: Optional[Sequence[int]] = None,
+        random_swap: bool = False,
+        modality_dropout: float = 0.0,
+    ) -> None:
+        import torch
+
+        self._torch = torch
+        self.pairs = pairs
+        self.residue_dict = residue_dict
+        self.modality_dims = list(modality_dims) if modality_dims else None
+        self.random_swap = random_swap
+        self.modality_dropout = float(modality_dropout)
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def _apply_modality_dropout(
+        self, xa: "torch.Tensor", xb: "torch.Tensor"
+    ) -> Tuple["torch.Tensor", "torch.Tensor"]:
+        if (
+            self.modality_dropout <= 0.0
+            or not self.modality_dims
+            or len(self.modality_dims) < 2
+        ):
+            return xa, xb
+        n_mod = len(self.modality_dims)
+        keep = [
+            self._torch.rand(1).item() >= self.modality_dropout for _ in range(n_mod)
+        ]
+        if not any(keep):
+            keep[int(self._torch.randint(0, n_mod, (1,)).item())] = True
+        if all(keep):
+            return xa, xb
+
+        scale = n_mod / float(sum(keep))
+        out_a, out_b = [], []
+        offset = 0
+        for dim, k in zip(self.modality_dims, keep):
+            sa = xa[:, offset : offset + dim]
+            sb = xb[:, offset : offset + dim]
+            if k:
+                out_a.append(sa * scale)
+                out_b.append(sb * scale)
+            else:
+                out_a.append(self._torch.zeros_like(sa))
+                out_b.append(self._torch.zeros_like(sb))
+            offset += dim
+        return self._torch.cat(out_a, dim=-1), self._torch.cat(out_b, dim=-1)
+
+    def __getitem__(self, idx: int):
+        p1, p2, label = self.pairs[idx]
+        if self.random_swap and self._torch.rand(1).item() < 0.5:
+            p1, p2 = p2, p1
+        xa = self.residue_dict[p1].float()
+        xb = self.residue_dict[p2].float()
+        if self.modality_dropout > 0.0:
+            xa, xb = self._apply_modality_dropout(xa, xb)
+        return xa, xb, float(label)
+
+
 def collate_residue_pairs(batch):
     """Pad variable-length `(x_a [La, D], x_b [Lb, D], label)` samples with boolean masks."""
     import torch

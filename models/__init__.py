@@ -38,4 +38,7 @@ def build_model(name: str, **kwargs) -> BasePPIModel:
 # Import concrete model definitions so decorators execute on package import.
 from models import degree_debiased  # noqa: E402, F401
 from models import example_mlp  # noqa: E402, F401
+from models import multiscale_motif_cnn  # noqa: E402, F401
+from models import residue_ban_contact  # noqa: E402, F401
 from models import spectral_bilinear  # noqa: E402, F401
+from models import tuna_sngp  # noqa: E402, F401

@@ -83,9 +83,9 @@ class MultiModalityEncoder(nn.Module):
             projected.append(F.gelu(proj(c_norm)))
             gate_logits.append(gate(c_norm))
 
-        weights = F.softmax(torch.cat(gate_logits, dim=-1), dim=-1)  # [B, M]
-        stacked = torch.stack(projected, dim=1)  # [B, M, H]
-        fused = (stacked * weights.unsqueeze(-1)).sum(dim=1)
+        weights = F.softmax(torch.cat(gate_logits, dim=-1), dim=-1)  # [..., M]
+        stacked = torch.stack(projected, dim=-2)  # [..., M, H]
+        fused = (stacked * weights.unsqueeze(-1)).sum(dim=-2)
         return self.out_norm(self.drop(fused))
 
 
