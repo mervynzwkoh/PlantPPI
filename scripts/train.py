@@ -36,7 +36,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import yaml
 from sklearn.metrics import average_precision_score
-from sklearn.model_selection import StratifiedShuffleSplit
+from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
 from torch.utils.data import DataLoader
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -139,29 +139,51 @@ def predict_logits(
     )
 
 
-def logits_to_proba(logits: np.ndarray, temperature: float = 1.0) -> np.ndarray:
-    scaled = np.clip(logits / max(1e-4, float(temperature)), -50.0, 50.0)
+def logits_to_proba(
+    logits: np.ndarray, temperature: float = 1.0, bias: float = 0.0
+) -> np.ndarray:
+    scaled = np.clip(
+        logits / max(1e-4, float(temperature)) + float(bias), -50.0, 50.0
+    )
     return (1.0 / (1.0 + np.exp(-scaled))).astype(np.float32)
 
 
-def fit_temperature(val_logits: np.ndarray, val_labels: np.ndarray) -> float:
-    """Fit scalar post-hoc temperature scaling strictly on C1 validation logits."""
+def fit_platt_calibration(
+    val_logits: np.ndarray, val_labels: np.ndarray
+) -> Tuple[float, float]:
+    """
+    Fit post-hoc Platt calibration `(temperature, bias)` strictly on C1 validation logits.
+
+    Applies monotonic affine scaling `logit / T + b` (`T > 0`), leaving AUPRC/AUROC
+    unchanged while correcting threshold-0.5 bias shifts (e.g. under pairwise ranking loss).
+    """
     if len(val_logits) < 10 or len(np.unique(val_labels)) < 2:
-        return 1.0
+        return 1.0, 0.0
     logits_t = torch.as_tensor(val_logits, dtype=torch.float32)
     labels_t = torch.as_tensor(val_labels, dtype=torch.float32)
     log_temp = nn.Parameter(torch.zeros(1))
-    optimizer = torch.optim.LBFGS([log_temp], lr=0.1, max_iter=50)
+    bias = nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.LBFGS([log_temp, bias], lr=0.1, max_iter=60)
 
     def _closure():
         optimizer.zero_grad()
         temp = torch.exp(log_temp).clamp(0.05, 10.0)
-        loss = F.binary_cross_entropy_with_logits(logits_t / temp, labels_t)
+        b = bias.clamp(-5.0, 5.0)
+        loss = F.binary_cross_entropy_with_logits(logits_t / temp + b, labels_t)
         loss.backward()
         return loss
 
     optimizer.step(_closure)
-    return float(torch.exp(log_temp).clamp(0.05, 10.0).item())
+    return (
+        float(torch.exp(log_temp).clamp(0.05, 10.0).item()),
+        float(bias.clamp(-5.0, 5.0).item()),
+    )
+
+
+def fit_temperature(val_logits: np.ndarray, val_labels: np.ndarray) -> float:
+    """Backward-compatible helper returning calibrated temperature scalar."""
+    temp, _ = fit_platt_calibration(val_logits, val_labels)
+    return temp
 
 
 def _resolve_model_kwargs(
@@ -210,11 +232,16 @@ def _build_internal_splits(
         )
 
     c1_labels = np.array([lbl for _, _, lbl in c1_all])
-    sss = StratifiedShuffleSplit(
-        n_splits=max(1, n_folds), test_size=val_fraction, random_state=seed
-    )
+    if n_folds > 1:
+        splitter = StratifiedKFold(
+            n_splits=n_folds, shuffle=True, random_state=seed
+        ).split(np.zeros(len(c1_labels)), c1_labels)
+    else:
+        splitter = StratifiedShuffleSplit(
+            n_splits=1, test_size=val_fraction, random_state=seed
+        ).split(np.zeros(len(c1_labels)), c1_labels)
     folds = []
-    for train_idx, val_idx in sss.split(np.zeros(len(c1_labels)), c1_labels):
+    for train_idx, val_idx in splitter:
         folds.append(
             {
                 "train_pairs": [c1_all[i] for i in train_idx],
@@ -250,7 +277,7 @@ def train_single_fold(
     model_kwargs: Dict[str, Any],
     train_cfg: Dict[str, Any],
     device: torch.device,
-) -> Tuple[nn.Module, float, Dict[str, float]]:
+) -> Tuple[nn.Module, float, float, Dict[str, float]]:
     epochs = int(train_cfg["epochs"])
     batch_size = int(train_cfg["batch_size"])
     lr = float(train_cfg["lr"])
@@ -376,16 +403,20 @@ def train_single_fold(
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    temperature = 1.0
+    temperature, cal_bias = 1.0, 0.0
     if calibrate_temp and val_all_pairs:
         val_logits = predict_logits(
             model, val_all_pairs, emb_dict, device, symmetric=symmetric_eval
         )
         val_y = np.array([lbl for _, _, lbl in val_all_pairs], dtype=int)
-        temperature = fit_temperature(val_logits, val_y)
-        print(f"  [Fold {fold_idx}] Calibrated post-hoc temperature T = {temperature:.4f}")
+        temperature, cal_bias = fit_platt_calibration(val_logits, val_y)
+        print(
+            f"  [Fold {fold_idx}] Calibrated post-hoc Platt scaling: "
+            f"T = {temperature:.4f}, b = {cal_bias:+.4f}"
+        )
     best_val_diag["temperature"] = float(temperature)
-    return model, temperature, best_val_diag
+    best_val_diag["calibration_bias"] = float(cal_bias)
+    return model, temperature, cal_bias, best_val_diag
 
 
 def main() -> None:
@@ -514,11 +545,11 @@ def main() -> None:
         seed=resolved_train["seed"],
     )
 
-    trained_models: List[Tuple[nn.Module, float]] = []
+    trained_models: List[Tuple[nn.Module, float, float]] = []
     fold_diagnostics: List[Dict[str, float]] = []
     for f_idx, fold in enumerate(folds):
         seed_everything(resolved_train["seed"] + f_idx)
-        model, temp, diag = train_single_fold(
+        model, temp, cal_bias, diag = train_single_fold(
             fold_idx=f_idx,
             fold=fold,
             emb_dict=emb_dict,
@@ -528,7 +559,7 @@ def main() -> None:
             train_cfg=resolved_train,
             device=device,
         )
-        trained_models.append((model, temp))
+        trained_models.append((model, temp, cal_bias))
         fold_diagnostics.append(diag)
         if len(folds) == 1:
             ckpt_path = Path(run_dir) / "best_model.pt"
@@ -545,7 +576,7 @@ def main() -> None:
             continue
 
         fold_probs = []
-        for model, temp in trained_models:
+        for model, temp, cal_bias in trained_models:
             logits = predict_logits(
                 model,
                 covered,
@@ -553,7 +584,7 @@ def main() -> None:
                 device,
                 symmetric=resolved_train["symmetric_eval"],
             )
-            fold_probs.append(logits_to_proba(logits, temperature=temp))
+            fold_probs.append(logits_to_proba(logits, temperature=temp, bias=cal_bias))
         scores = np.mean(fold_probs, axis=0)
 
         y_true = np.array([lbl for _, _, lbl in covered])
@@ -570,6 +601,9 @@ def main() -> None:
             )
             m["temperature_mean"] = float(
                 np.mean([d["temperature"] for d in fold_diagnostics])
+            )
+            m["calibration_bias_mean"] = float(
+                np.mean([d["calibration_bias"] for d in fold_diagnostics])
             )
 
         metrics_by_split[split_name] = m

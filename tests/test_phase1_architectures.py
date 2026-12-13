@@ -352,3 +352,74 @@ def test_phase1_cli_and_compare_runs_smoke(tmp_path):
     assert out_csv.exists() and out_md.exists()
     md_text = out_md.read_text(encoding="utf-8")
     assert "smoke_spectral" in md_text and "smoke_debiased" in md_text
+
+
+def test_platt_calibration_and_multifold_cli(tmp_path):
+    from scripts.train import fit_platt_calibration, logits_to_proba
+
+    # Shifted logits (+3 bias) should be re-centered by Platt calibration
+    rng = np.random.RandomState(42)
+    y = np.array([1] * 20 + [0] * 180)
+    raw_logits = np.where(y == 1, 5.0, 2.0) + rng.normal(0.0, 0.5, size=200)
+    temp, bias = fit_platt_calibration(raw_logits, y)
+    assert 0.05 <= temp <= 10.0
+    assert bias < 0.0
+    probs = logits_to_proba(raw_logits, temperature=temp, bias=bias)
+    assert probs[y == 1].mean() > 0.5 and probs[y == 0].mean() < 0.5
+
+    # Verify 2-fold protein_disjoint & random_pair CLI checkpoints
+    prots, c1_pairs = _make_synthetic_pairs(n_prots=24, n_pairs=120, seed=55)
+    c1_tsv = tmp_path / "c1.tsv"
+    c2_tsv = tmp_path / "c2.tsv"
+    c1_tsv.write_text(
+        "protein_a\tprotein_b\tlabel\n"
+        + "".join(f"{a}\t{b}\t{lbl}\n" for a, b, lbl in c1_pairs),
+        encoding="utf-8",
+    )
+    c2_tsv.write_text(
+        "protein_a\tprotein_b\tlabel\n"
+        + "".join(f"{prots[i]}\tU{i}\t{i % 2}\n" for i in range(10)),
+        encoding="utf-8",
+    )
+    emb = {p: torch.randn(16) for p in prots + [f"U{i}" for i in range(10)]}
+    emb_path = tmp_path / "emb.pkl"
+    with open(emb_path, "wb") as f:
+        pickle.dump(emb, f)
+
+    ds_cfg = tmp_path / "ds.yaml"
+    ds_cfg.write_text(
+        yaml.safe_dump({"suite": "ESMAraPPI", "splits": {"c1_train": str(c1_tsv), "c2_test": str(c2_tsv)}}),
+        encoding="utf-8",
+    )
+    runs_root = tmp_path / "runs_2f"
+    for mode, name in [("protein_disjoint", "kf_pd"), ("random_pair", "kf_rp")]:
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts" / "train.py"),
+                "--dataset",
+                str(ds_cfg),
+                "--model",
+                str(ROOT / "configs" / "models" / "multi_plm_spectral_bilinear.yaml"),
+                "--embeddings",
+                str(emb_path),
+                "--val_split_mode",
+                mode,
+                "--n_folds",
+                "2",
+                "--epochs",
+                "1",
+                "--batch_size",
+                "16",
+                "--output_root",
+                str(runs_root),
+                "--exp_name",
+                name,
+            ],
+            check=True,
+        )
+        rdir = runs_root / name
+        assert (rdir / "best_model_fold0.pt").exists()
+        assert (rdir / "best_model_fold1.pt").exists()
+        metrics = json.loads((rdir / "metrics.json").read_text(encoding="utf-8"))
+        assert "calibration_bias_mean" in metrics["c1_train"]

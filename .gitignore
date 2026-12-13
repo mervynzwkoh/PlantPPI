@@ -22,6 +22,8 @@ htmlcov/
 .env
 .env.*
 *.log
+logs/*
+!logs/.gitkeep
 
 # Sequence databases & raw proteomes (reproducible via scripts/setup_sequences.py)
 data/sequences/*.pkl

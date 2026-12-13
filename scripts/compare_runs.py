@@ -10,7 +10,7 @@ correlation) and ESMAraPPI (C2/C3) AUPRC side-by-side.
 import argparse
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Sequence, Union
 
 import pandas as pd
 import yaml
@@ -109,10 +109,15 @@ def _infer_suite(cfg: Dict[str, Any], metrics: Dict[str, Any]) -> str:
     return "Custom"
 
 
-def collect_runs(runs_dir: Path, include_refs: bool = True) -> pd.DataFrame:
+def collect_runs(
+    runs_dirs: Union[Path, Sequence[Path]], include_refs: bool = True
+) -> pd.DataFrame:
     rows: List[Dict[str, Any]] = list(REFERENCE_ROWS) if include_refs else []
+    dir_list = [runs_dirs] if isinstance(runs_dirs, Path) else list(runs_dirs)
 
-    if runs_dir.exists():
+    for runs_dir in dir_list:
+        if not runs_dir.exists():
+            continue
         for run_path in sorted(runs_dir.iterdir()):
             if not run_path.is_dir():
                 continue
@@ -189,13 +194,18 @@ def format_markdown_table(df: pd.DataFrame) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compare PlantPPI benchmark runs")
-    parser.add_argument("--runs_dir", default="runs", help="Directory containing run folders")
+    parser.add_argument(
+        "--runs_dir",
+        nargs="+",
+        default=["runs"],
+        help="One or more directories containing run folders",
+    )
     parser.add_argument("--no_refs", action="store_true", help="Exclude reference baselines")
     parser.add_argument("--output_csv", default=None, help="Optional path to save CSV summary")
     parser.add_argument("--output_md", default=None, help="Optional path to save Markdown table")
     args = parser.parse_args()
 
-    df = collect_runs(Path(args.runs_dir), include_refs=not args.no_refs)
+    df = collect_runs([Path(d) for d in args.runs_dir], include_refs=not args.no_refs)
     if df.empty:
         print(f"No runs found in {args.runs_dir}")
         return
