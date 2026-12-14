@@ -543,3 +543,184 @@ def collate_residue_pairs(batch):
         labels[i] = float(lbl)
 
     return xa_pad, mask_a, xb_pad, mask_b, labels
+
+
+def load_pair_prior_h5(
+    h5_paths: Union[str, Path, Sequence[Union[str, Path]]],
+) -> Tuple[Dict[str, Tuple["torch.Tensor", float]], int]:
+    """
+    Load one or more compact PPLM pair-prior `.h5` files built by `scripts/extract_pplm_prior.py`.
+
+    Returns `(prior_map, inter_dim)` where `prior_map` maps symmetric canonical keys
+    `"A-B"` (and `"B-A"` lookup supported via helper) to `(inter_feat [1320] float16, zs_logit float)`.
+    """
+    import h5py
+    import torch
+
+    if isinstance(h5_paths, (str, Path)):
+        paths = [str(h5_paths)]
+    else:
+        paths = [str(p) for p in h5_paths if p and os.path.exists(str(p))]
+    if not paths:
+        raise ValueError("No valid pair-prior HDF5 files found.")
+
+    prior_map: Dict[str, Tuple[torch.Tensor, float]] = {}
+    inter_dim = 0
+
+    for fp in paths:
+        with h5py.File(fp, "r") as hf:
+            raw_ids = hf["pair_ids"][:]
+            max_inter = hf["max_inter_attn"][:]  # [N, 660]
+            mean_inter = hf["mean_inter_attn"][:]  # [N, 660]
+            zs_logits = hf["zs_logit"][:]  # [N]
+
+            inter_cat = torch.cat(
+                [
+                    torch.as_tensor(max_inter, dtype=torch.float16),
+                    torch.as_tensor(mean_inter, dtype=torch.float16),
+                ],
+                dim=-1,
+            )
+            inter_dim = int(inter_cat.shape[-1])
+
+            for idx, raw_pid in enumerate(raw_ids):
+                pid = (
+                    raw_pid.decode("utf-8")
+                    if isinstance(raw_pid, (bytes, bytearray))
+                    else str(raw_pid)
+                )
+                prior_map[pid] = (inter_cat[idx], float(zs_logits[idx]))
+
+    return prior_map, inter_dim
+
+
+def lookup_pair_prior(
+    prior_map: Dict[str, Tuple["torch.Tensor", float]],
+    p1: str,
+    p2: str,
+) -> Optional[Tuple["torch.Tensor", float]]:
+    """Order-invariant lookup for `(p1, p2)` or `(p2, p1)` in a pair-prior dict."""
+    val = prior_map.get(f"{p1}-{p2}")
+    if val is not None:
+        return val
+    return prior_map.get(f"{p2}-{p1}")
+
+
+class UnifiedPairDataset:
+    """
+    Dataset yielding Phase 2 residue token tensors `(x_a, x_b)` paired with
+    PPLM inter-chain attention features, frozen zero-shot logit, and label.
+    """
+
+    def __init__(
+        self,
+        pairs: List[Tuple[str, str, int]],
+        residue_dict: Dict[str, "torch.Tensor"],
+        prior_map: Optional[Dict[str, Tuple["torch.Tensor", float]]] = None,
+        inter_dim: int = 1320,
+        modality_dims: Optional[Sequence[int]] = None,
+        random_swap: bool = False,
+        modality_dropout: float = 0.0,
+    ) -> None:
+        import torch
+
+        self._torch = torch
+        self.pairs = pairs
+        self.residue_dict = residue_dict
+        self.prior_map = prior_map
+        self.inter_dim = int(inter_dim)
+        self.modality_dims = list(modality_dims) if modality_dims else None
+        self.random_swap = random_swap
+        self.modality_dropout = float(modality_dropout)
+        self._zero_inter = torch.zeros(self.inter_dim, dtype=torch.float32)
+
+    def __len__(self) -> int:
+        return len(self.pairs)
+
+    def _apply_modality_dropout(
+        self, xa: "torch.Tensor", xb: "torch.Tensor"
+    ) -> Tuple["torch.Tensor", "torch.Tensor"]:
+        if (
+            self.modality_dropout <= 0.0
+            or not self.modality_dims
+            or len(self.modality_dims) < 2
+        ):
+            return xa, xb
+        n_mod = len(self.modality_dims)
+        keep = [
+            self._torch.rand(1).item() >= self.modality_dropout for _ in range(n_mod)
+        ]
+        if not any(keep):
+            keep[int(self._torch.randint(0, n_mod, (1,)).item())] = True
+        if all(keep):
+            return xa, xb
+
+        scale = n_mod / float(sum(keep))
+        out_a, out_b = [], []
+        offset = 0
+        for dim, k in zip(self.modality_dims, keep):
+            sa = xa[:, offset : offset + dim]
+            sb = xb[:, offset : offset + dim]
+            if k:
+                out_a.append(sa * scale)
+                out_b.append(sb * scale)
+            else:
+                out_a.append(self._torch.zeros_like(sa))
+                out_b.append(self._torch.zeros_like(sb))
+            offset += dim
+        return self._torch.cat(out_a, dim=-1), self._torch.cat(out_b, dim=-1)
+
+    def __getitem__(self, idx: int):
+        p1, p2, label = self.pairs[idx]
+        if self.random_swap and self._torch.rand(1).item() < 0.5:
+            p1, p2 = p2, p1
+        xa = self.residue_dict[p1].float()
+        xb = self.residue_dict[p2].float()
+        if self.modality_dropout > 0.0:
+            xa, xb = self._apply_modality_dropout(xa, xb)
+
+        if self.prior_map is not None:
+            hit = lookup_pair_prior(self.prior_map, p1, p2)
+            if hit is not None:
+                inter_feat = hit[0].float()
+                zs_logit = float(hit[1])
+                has_prior = 1.0
+            else:
+                inter_feat = self._zero_inter
+                zs_logit = 0.0
+                has_prior = 0.0
+        else:
+            inter_feat = self._zero_inter
+            zs_logit = 0.0
+            has_prior = 0.0
+
+        return xa, xb, inter_feat, zs_logit, has_prior, float(label)
+
+
+def collate_unified_pairs(batch):
+    """Pad variable-length unified pair samples with boolean masks and pair priors."""
+    import torch
+
+    bsz = len(batch)
+    max_la = max(item[0].shape[0] for item in batch)
+    max_lb = max(item[1].shape[0] for item in batch)
+    dim = batch[0][0].shape[-1]
+
+    xa_pad = torch.zeros((bsz, max_la, dim), dtype=torch.float32)
+    xb_pad = torch.zeros((bsz, max_lb, dim), dtype=torch.float32)
+    mask_a = torch.zeros((bsz, max_la), dtype=torch.bool)
+    mask_b = torch.zeros((bsz, max_lb), dtype=torch.bool)
+    inter_feats = torch.stack([item[2] for item in batch], dim=0)
+    zs_logits = torch.tensor([item[3] for item in batch], dtype=torch.float32)
+    has_prior = torch.tensor([item[4] for item in batch], dtype=torch.float32)
+    labels = torch.tensor([item[5] for item in batch], dtype=torch.float32)
+
+    for i, item in enumerate(batch):
+        xa, xb = item[0], item[1]
+        la, lb = xa.shape[0], xb.shape[0]
+        xa_pad[i, :la] = xa
+        xb_pad[i, :lb] = xb
+        mask_a[i, :la] = True
+        mask_b[i, :lb] = True
+
+    return xa_pad, mask_a, xb_pad, mask_b, inter_feats, zs_logits, has_prior, labels

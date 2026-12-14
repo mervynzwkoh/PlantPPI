@@ -20,10 +20,19 @@ def _extract_logits(output: Union[torch.Tensor, Dict[str, torch.Tensor]]) -> tor
 
 
 def _add_aux_loss(
-    loss: torch.Tensor, output: Union[torch.Tensor, Dict[str, torch.Tensor]]
+    loss: torch.Tensor,
+    output: Union[torch.Tensor, Dict[str, torch.Tensor]],
+    targets: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    if isinstance(output, dict) and output.get("aux_loss") is not None:
-        return loss + output["aux_loss"]
+    if isinstance(output, dict):
+        if output.get("aux_loss") is not None:
+            loss = loss + output["aux_loss"]
+        if output.get("gp_logits") is not None and targets is not None:
+            gp_bce = F.binary_cross_entropy_with_logits(
+                output["gp_logits"].float().reshape(-1),
+                targets.float().reshape(-1),
+            )
+            loss = loss + 0.2 * gp_bce
     return loss
 
 
@@ -52,7 +61,9 @@ class SmoothedBCEWithLogitsLoss(nn.Module):
             else None
         )
         return _add_aux_loss(
-            F.binary_cross_entropy_with_logits(logits, y, pos_weight=pw), output
+            F.binary_cross_entropy_with_logits(logits, y, pos_weight=pw),
+            output,
+            targets=targets,
         )
 
 
@@ -92,7 +103,7 @@ class BinaryFocalLoss(nn.Module):
                 torch.full_like(y_raw, 1.0 - float(self.alpha)),
             )
             loss = alpha_t * loss
-        return _add_aux_loss(loss.mean(), output)
+        return _add_aux_loss(loss.mean(), output, targets=targets)
 
 
 class AsymmetricFocalLoss(nn.Module):
@@ -133,7 +144,7 @@ class AsymmetricFocalLoss(nn.Module):
             gamma = self.gamma_pos * y + self.gamma_neg * (1.0 - y)
             loss = loss * (1.0 - pt).clamp(min=0.0).pow(gamma)
 
-        return _add_aux_loss(loss.mean(), output)
+        return _add_aux_loss(loss.mean(), output, targets=targets)
 
 
 class BCERankingHybridLoss(nn.Module):
@@ -174,7 +185,7 @@ class BCERankingHybridLoss(nn.Module):
                 rank_loss = F.softplus(self.margin - diff).mean()
                 loss = loss + self.lambda_rank * rank_loss
 
-        return _add_aux_loss(loss, output)
+        return _add_aux_loss(loss, output, targets=targets)
 
 
 class DegreeDebiasedLoss(nn.Module):

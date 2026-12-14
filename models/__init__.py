@@ -43,3 +43,4 @@ from models import multiscale_motif_cnn  # noqa: E402, F401
 from models import residue_ban_contact  # noqa: E402, F401
 from models import spectral_bilinear  # noqa: E402, F401
 from models import tuna_sngp  # noqa: E402, F401
+from models import unified_plant_ppi  # noqa: E402, F401

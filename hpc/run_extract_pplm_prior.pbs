@@ -1,0 +1,80 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Template: Extract / Pack Compact Per-Split PPLM Prior HDF5 Caches
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+#
+# Automatically uses FAST conversion (`--from_pkl_dir`) if legacy `.pkl` feature
+# directories already exist under `features/pplm/`, otherwise runs frozen PPLM
+# directly from sequence DBs with `--resume`.
+#
+# Usage:
+#   qsub hpc/run_extract_pplm_prior.pbs
+#   qsub -v PKL_ROOT=features/pplm hpc/run_extract_pplm_prior.pbs
+# ==============================================================================
+#PBS -N plantppi_pplm_prior
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=08:00:00
+#PBS -j oe
+#PBS -o logs/plantppi_extract_pplm_prior.log
+
+set -e
+
+if [ -d "$PBS_O_WORKDIR/scripts" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/scripts" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+mkdir -p logs features/pplm_prior
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+PKL_ROOT="${PKL_ROOT:-features/pplm}"
+OUT_DIR="${OUT_DIR:-features/pplm_prior}"
+ARA_SEQ="data/sequences/uniprot_arabidopsis_final.pkl"
+RICE_SEQ="data/sequences/uniprot_rice_final.pkl"
+
+extract_split() {
+    local tsv="$1"
+    local out_h5="$2"
+    local seq_db="$3"
+    local pkl_sub="$4"
+
+    local cmd=(
+        python -u scripts/extract_pplm_prior.py
+        --input "$tsv"
+        --output "$out_h5"
+        --seq_db "$seq_db"
+        --amp_dtype bf16
+        --resume
+        --gpu_id 0
+    )
+    if [ -n "$pkl_sub" ] && [ -d "${PKL_ROOT}/${pkl_sub}" ]; then
+        cmd+=(--from_pkl_dir "${PKL_ROOT}/${pkl_sub}")
+    fi
+    echo ">>> Building $out_h5"
+    "${cmd[@]}"
+}
+
+# DeepAraPPI splits (C1, C2, C3, Rice)
+extract_split data/deeparappi/rice_test.tsv "${OUT_DIR}/deeparappi_rice_test.h5" "$RICE_SEQ" "DeepAraPPI_Rice"
+extract_split data/deeparappi/c1_train.tsv  "${OUT_DIR}/deeparappi_c1_train.h5"  "$ARA_SEQ"  "DeepAraPPI_C1"
+extract_split data/deeparappi/c3_test.tsv   "${OUT_DIR}/deeparappi_c3_test.h5"   "$ARA_SEQ"  "DeepAraPPI_C3"
+extract_split data/deeparappi/c2_test.tsv   "${OUT_DIR}/deeparappi_c2_test.h5"   "$ARA_SEQ"  "DeepAraPPI_C2"
+
+# ESMAraPPI splits (C1, C2, C3)
+extract_split data/esmarappi/c1_train.tsv   "${OUT_DIR}/esmarappi_c1_train.h5"   "$ARA_SEQ"  "ESMAraPPI_C1"
+extract_split data/esmarappi/c3_test.tsv    "${OUT_DIR}/esmarappi_c3_test.h5"    "$ARA_SEQ"  "ESMAraPPI_C3"
+extract_split data/esmarappi/c2_test.tsv    "${OUT_DIR}/esmarappi_c2_test.h5"    "$ARA_SEQ"  "ESMAraPPI_C2"
+
+echo "=== All compact PPLM prior HDF5 caches ready in ${OUT_DIR}/ ==="
+ls -lh "${OUT_DIR}"/*.h5

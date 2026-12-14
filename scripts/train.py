@@ -9,11 +9,13 @@ artifacts cleanly to `runs/<exp_name>/`.
 Supports:
   - Tier 1: Single or multi-PLM pooled `.pkl` caches (`--embeddings`, `--rice_embeddings`)
   - Tier 2: Single or multi-PLM residue/segment `.h5` caches (`--residue_h5`, `--rice_residue_h5`)
+  - Tier 3: Unified Dual-Pathway models combining residue `.h5` + PPLM pair-prior `.h5`
+            (`--pair_prior_h5`) with C1-only unsupervised OOD trust gating (`utils/ood.py`)
   - Protein-disjoint C2/C3-proxy internal validation & K-fold CV exclusively inside `c1_train`
   - Pluggable imbalanced/debiased/auxiliary loss functions (`utils/losses.py`)
   - Automatic SNGP Laplace precision/covariance fitting (`fit_gp_covariance`) on best weights
   - Post-hoc Platt calibration (`logit / T + b`) fitted strictly on C1 validation logits
-  - Node-degree shortcutting diagnostic (Spearman rho on C2 test scores vs. C1 train degree)
+  - Node-degree shortcutting & OOD trust diagnostics in `metrics.json`
 """
 
 import argparse
@@ -43,13 +45,18 @@ from utils.data import (  # noqa: E402
     MultiFeaturePairDataset,
     PairEmbeddingDataset,
     ResidueRAMPairDataset,
+    UnifiedPairDataset,
     collate_residue_pairs,
+    collate_unified_pairs,
     load_dataset_suite,
+    load_pair_prior_h5,
     load_residue_h5_store,
+    lookup_pair_prior,
     merge_multi_embeddings,
 )
 from utils.losses import build_loss  # noqa: E402
 from utils.metrics import compute_metrics  # noqa: E402
+from utils.ood import ProteinOODTrustEstimator  # noqa: E402
 from utils.runs import (  # noqa: E402
     create_run_dir,
     save_config,
@@ -115,7 +122,27 @@ def _build_dataloader(
     modality_dims: Optional[List[int]] = None,
     random_swap: bool = False,
     modality_dropout: float = 0.0,
+    prior_map: Optional[Dict[str, Tuple[torch.Tensor, float]]] = None,
+    inter_dim: int = 1320,
 ) -> DataLoader:
+    if input_mode == "unified":
+        ds = UnifiedPairDataset(
+            pairs,
+            feature_dict,
+            prior_map=prior_map,
+            inter_dim=inter_dim,
+            modality_dims=modality_dims,
+            random_swap=random_swap,
+            modality_dropout=modality_dropout,
+        )
+        return DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            num_workers=0,
+            collate_fn=collate_unified_pairs,
+        )
+
     if input_mode == "residue":
         ds = ResidueRAMPairDataset(
             pairs,
@@ -155,26 +182,71 @@ def predict_logits(
     batch_size: int = 512,
     symmetric: bool = True,
     amp_dtype: Optional[torch.dtype] = None,
-) -> Tuple[np.ndarray, Optional[float]]:
-    """Predict raw logits (and optional mean GP uncertainty variance) for pairs."""
+    prior_map: Optional[Dict[str, Tuple[torch.Tensor, float]]] = None,
+    inter_dim: int = 1320,
+    ood_estimator: Optional[ProteinOODTrustEstimator] = None,
+    return_details: bool = False,
+):
+    """Predict raw logits (and optional GP uncertainty / OOD trust diagnostics) for pairs."""
     model.eval()
     if not pairs:
-        return np.array([], dtype=np.float32), None
+        empty = np.array([], dtype=np.float32)
+        if return_details:
+            return {
+                "logits": empty,
+                "z_unified": empty,
+                "gp_vars": None,
+                "gp_var_mean": None,
+                "ood_dist_mean": None,
+                "trust_gamma_mean": None,
+            }
+        return empty, None
 
-    eval_bs = min(batch_size, 256) if input_mode == "residue" else batch_size
+    eval_bs = min(batch_size, 256) if input_mode in ("residue", "unified") else batch_size
     loader = _build_dataloader(
         pairs,
         feature_dict,
         input_mode=input_mode,
         batch_size=eval_bs,
         shuffle=False,
+        prior_map=prior_map,
+        inter_dim=inter_dim,
     )
     use_amp = device.type == "cuda" and amp_dtype is not None
+
     out_logits = []
-    gp_vars = []
+    out_z_unified = []
+    out_zs_logits = []
+    out_has_prior = []
+    gp_vars_list = []
 
     for batch in loader:
-        if input_mode == "residue":
+        if input_mode == "unified":
+            x_a, mask_a, x_b, mask_b, inter_feat, zs_logit, has_prior, _ = batch
+            x_a, mask_a = x_a.to(device), mask_a.to(device)
+            x_b, mask_b = x_b.to(device), mask_b.to(device)
+            inter_feat = inter_feat.to(device)
+            zs_logit = zs_logit.to(device)
+            has_prior = has_prior.to(device)
+            kw_ab = {
+                "mask_a": mask_a,
+                "mask_b": mask_b,
+                "inter_feat": inter_feat,
+                "zs_logit": zs_logit,
+                "has_prior": has_prior,
+                "trust_gamma": None,
+            }
+            kw_ba = {
+                "mask_a": mask_b,
+                "mask_b": mask_a,
+                "inter_feat": inter_feat,
+                "zs_logit": zs_logit,
+                "has_prior": has_prior,
+                "trust_gamma": None,
+            }
+            out_zs_logits.append(zs_logit.detach().cpu().float().numpy())
+            out_has_prior.append(has_prior.detach().cpu().float().numpy())
+        elif input_mode == "residue":
             x_a, mask_a, x_b, mask_b, _ = batch
             x_a, mask_a = x_a.to(device), mask_a.to(device)
             x_b, mask_b = x_b.to(device), mask_b.to(device)
@@ -185,7 +257,7 @@ def predict_logits(
             x_a, x_b = x_a.to(device), x_b.to(device)
             kw_ab, kw_ba = {}, {}
 
-        if use_amp:
+        if use_amp and amp_dtype is not None:
             with torch.amp.autocast(device_type="cuda", dtype=amp_dtype):
                 aux_ab = model.forward_with_aux(x_a, x_b, **kw_ab)
                 l_ab = aux_ab["logits"].reshape(-1)
@@ -204,11 +276,51 @@ def predict_logits(
                 logits = l_ab
 
         out_logits.append(logits.detach().cpu().float().numpy())
+        if isinstance(aux_ab, dict) and "z_unified" in aux_ab:
+            out_z_unified.append(aux_ab["z_unified"].detach().cpu().float().numpy().reshape(-1))
         if isinstance(aux_ab, dict) and "gp_variance" in aux_ab:
-            gp_vars.append(aux_ab["gp_variance"].detach().cpu().float().numpy().reshape(-1))
+            gp_vars_list.append(aux_ab["gp_variance"].detach().cpu().float().numpy().reshape(-1))
 
     all_logits = np.concatenate(out_logits, axis=0)
-    mean_var = float(np.mean(np.concatenate(gp_vars, axis=0))) if gp_vars else None
+    all_gp_vars = np.concatenate(gp_vars_list, axis=0) if gp_vars_list else None
+    mean_var = float(np.mean(all_gp_vars)) if all_gp_vars is not None else None
+    all_z_unified = np.concatenate(out_z_unified, axis=0) if out_z_unified else all_logits
+
+    ood_dist_mean = None
+    trust_gamma_mean = None
+
+    # Apply unsupervised C1-calibrated OOD-gated fusion for UnifiedPlantPPI
+    if (
+        input_mode == "unified"
+        and ood_estimator is not None
+        and ood_estimator.is_calibrated
+        and hasattr(model, "apply_anchored_fusion")
+        and getattr(model, "anchor_mode", "") == "ood_gated"
+        and out_zs_logits
+    ):
+        pair_dists = ood_estimator.score_pairs(pairs, feature_dict, device=device)
+        gammas = ood_estimator.compute_trust_gamma(pair_dists, gp_vars=all_gp_vars)
+        ood_dist_mean = float(np.mean(pair_dists))
+        trust_gamma_mean = float(np.mean(gammas))
+
+        z_u_t = torch.as_tensor(all_z_unified, dtype=torch.float32, device=device)
+        zs_t = torch.as_tensor(np.concatenate(out_zs_logits, axis=0), dtype=torch.float32, device=device)
+        hp_t = torch.as_tensor(np.concatenate(out_has_prior, axis=0), dtype=torch.float32, device=device)
+        g_t = torch.as_tensor(gammas, dtype=torch.float32, device=device)
+        fused = model.apply_anchored_fusion(
+            z_unified=z_u_t, zs_logit=zs_t, has_prior=hp_t, trust_gamma=g_t
+        )
+        all_logits = fused.detach().cpu().float().numpy()
+
+    if return_details:
+        return {
+            "logits": all_logits,
+            "z_unified": all_z_unified,
+            "gp_vars": all_gp_vars,
+            "gp_var_mean": mean_var,
+            "ood_dist_mean": ood_dist_mean,
+            "trust_gamma_mean": trust_gamma_mean,
+        }
     return all_logits, mean_var
 
 
@@ -263,12 +375,16 @@ def _resolve_model_kwargs(
     raw_kwargs: Dict[str, Any],
     total_embed_dim: int,
     modality_dims: List[int],
+    inter_dim: Optional[int] = None,
 ) -> Dict[str, Any]:
     resolved = dict(raw_kwargs)
     if str(resolved.get("embed_dim", "")).lower() == "auto":
         resolved["embed_dim"] = int(total_embed_dim)
     if str(resolved.get("modality_dims", "")).lower() == "auto":
         resolved["modality_dims"] = list(modality_dims)
+    if inter_dim is not None and "inter_dim" in resolved:
+        if str(resolved["inter_dim"]).lower() == "auto" or inter_dim > 0:
+            resolved["inter_dim"] = int(inter_dim)
     return resolved
 
 
@@ -350,7 +466,9 @@ def train_single_fold(
     model_kwargs: Dict[str, Any],
     train_cfg: Dict[str, Any],
     device: torch.device,
-) -> Tuple[nn.Module, float, float, Dict[str, float]]:
+    prior_map: Optional[Dict[str, Tuple[torch.Tensor, float]]] = None,
+    inter_dim: int = 1320,
+) -> Tuple[nn.Module, float, float, Dict[str, float], Optional[ProteinOODTrustEstimator]]:
     epochs = int(train_cfg["epochs"])
     batch_size = int(train_cfg["batch_size"])
     lr = float(train_cfg["lr"])
@@ -388,9 +506,36 @@ def train_single_fold(
         modality_dims=modality_dims,
         random_swap=True,
         modality_dropout=modality_dropout,
+        prior_map=prior_map,
+        inter_dim=inter_dim,
     )
 
     model = build_model(model_name, **model_kwargs).to(device)
+
+    # Strictly C1-val Platt alignment for frozen zero-shot prior logits (before training)
+    if (
+        input_mode == "unified"
+        and prior_map is not None
+        and hasattr(model, "set_prior_calibration")
+        and val_all_pairs
+    ):
+        val_zs, val_zs_y = [], []
+        for p1, p2, lbl in val_all_pairs:
+            hit = lookup_pair_prior(prior_map, p1, p2)
+            if hit is not None:
+                val_zs.append(float(hit[1]))
+                val_zs_y.append(int(lbl))
+        if len(val_zs) >= 10:
+            zs_t, zs_b = fit_platt_calibration(
+                np.asarray(val_zs, dtype=np.float32),
+                np.asarray(val_zs_y, dtype=int),
+            )
+            model.set_prior_calibration(zs_t, zs_b)
+            print(
+                f"  [Fold {fold_idx}] Aligned zero-shot prior on C1 val: "
+                f"T_zs = {zs_t:.4f}, b_zs = {zs_b:+.4f}"
+            )
+
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = _make_lr_scheduler(optimizer, epochs, warmup_epochs)
     criterion = build_loss(train_cfg.get("loss"))
@@ -404,7 +549,23 @@ def train_single_fold(
         model.train()
         running_loss = 0.0
         for batch in train_loader:
-            if input_mode == "residue":
+            if input_mode == "unified":
+                x_a, mask_a, x_b, mask_b, inter_feat, zs_logit, has_prior, y = batch
+                x_a, mask_a = x_a.to(device), mask_a.to(device)
+                x_b, mask_b = x_b.to(device), mask_b.to(device)
+                inter_feat = inter_feat.to(device)
+                zs_logit = zs_logit.to(device)
+                has_prior = has_prior.to(device)
+                y = y.to(device).float()
+                fwd_kw = {
+                    "mask_a": mask_a,
+                    "mask_b": mask_b,
+                    "inter_feat": inter_feat,
+                    "zs_logit": zs_logit,
+                    "has_prior": has_prior,
+                    "trust_gamma": None,
+                }
+            elif input_mode == "residue":
                 x_a, mask_a, x_b, mask_b, y = batch
                 x_a, mask_a = x_a.to(device), mask_a.to(device)
                 x_b, mask_b = x_b.to(device), mask_b.to(device)
@@ -442,6 +603,8 @@ def train_single_fold(
             input_mode=input_mode,
             symmetric=symmetric_eval,
             amp_dtype=amp_dtype,
+            prior_map=prior_map,
+            inter_dim=inter_dim,
         )
         c2_y = np.array([lbl for _, _, lbl in val_c2_pairs], dtype=int)
         c2_auprc = _safe_auprc(c2_y, logits_to_proba(c2_logits))
@@ -454,6 +617,8 @@ def train_single_fold(
             input_mode=input_mode,
             symmetric=symmetric_eval,
             amp_dtype=amp_dtype,
+            prior_map=prior_map,
+            inter_dim=inter_dim,
         )
         c3_y = np.array([lbl for _, _, lbl in val_c3_pairs], dtype=int)
         c3_auprc = _safe_auprc(c3_y, logits_to_proba(c3_logits))
@@ -505,13 +670,54 @@ def train_single_fold(
             input_mode=input_mode,
             batch_size=min(batch_size, 256),
             shuffle=False,
+            prior_map=prior_map,
+            inter_dim=inter_dim,
         )
         model.fit_gp_covariance(gp_loader, device)
         print(f"  [Fold {fold_idx}] Fitted SNGP Laplace covariance matrix on training fold")
 
+    # Fit C1-only unsupervised OOD trust estimator for unified models
+    ood_estimator: Optional[ProteinOODTrustEstimator] = None
+    if input_mode == "unified" and getattr(model, "anchor_mode", "") == "ood_gated":
+        ood_cfg = dict(train_cfg.get("ood") or {})
+        ood_estimator = ProteinOODTrustEstimator(
+            k=int(ood_cfg.get("k", 15)),
+            gamma_min=float(ood_cfg.get("gamma_min", 0.20)),
+            kappa=float(ood_cfg.get("kappa", 1.5)),
+            val_quantile=float(ood_cfg.get("val_quantile", 0.85)),
+            gp_weight=float(ood_cfg.get("gp_weight", 0.35)),
+        )
+        train_prots = sorted({p1 for p1, _, _ in train_pairs} | {p2 for _, p2, _ in train_pairs})
+        ood_estimator.fit_proteins(train_prots, feature_dict)
+
+        ood_calib_pairs = val_c3_pairs if len(val_c3_pairs) >= 20 else val_all_pairs
+        val_det = predict_logits(
+            model,
+            ood_calib_pairs,
+            feature_dict,
+            device,
+            input_mode=input_mode,
+            symmetric=symmetric_eval,
+            amp_dtype=amp_dtype,
+            prior_map=prior_map,
+            inter_dim=inter_dim,
+            return_details=True,
+        )
+        ood_state = ood_estimator.calibrate_from_val(
+            ood_calib_pairs,
+            feature_dict,
+            val_gp_vars=val_det["gp_vars"],
+            device=device,
+        )
+        print(
+            f"  [Fold {fold_idx}] Calibrated C1-only OOD trust gate: "
+            f"emb_mean={ood_state['emb_mean']:.4f}, use_gp={bool(ood_state['use_gp'])}, "
+            f"tau_c1={ood_state['tau_c1']:.4f}"
+        )
+
     temperature, cal_bias = 1.0, 0.0
     if calibrate_temp and val_all_pairs:
-        val_logits, _ = predict_logits(
+        val_det = predict_logits(
             model,
             val_all_pairs,
             feature_dict,
@@ -519,16 +725,31 @@ def train_single_fold(
             input_mode=input_mode,
             symmetric=symmetric_eval,
             amp_dtype=amp_dtype,
+            prior_map=prior_map,
+            inter_dim=inter_dim,
+            return_details=True,
         )
         val_y = np.array([lbl for _, _, lbl in val_all_pairs], dtype=int)
-        temperature, cal_bias = fit_platt_calibration(val_logits, val_y)
-        print(
-            f"  [Fold {fold_idx}] Calibrated post-hoc Platt scaling: "
-            f"T = {temperature:.4f}, b = {cal_bias:+.4f}"
-        )
+        if input_mode == "unified" and getattr(model, "anchor_mode", "") == "ood_gated" and hasattr(model, "set_unified_calibration"):
+            u_t, u_b = fit_platt_calibration(val_det["z_unified"], val_y)
+            model.set_unified_calibration(u_t, u_b)
+            print(
+                f"  [Fold {fold_idx}] Calibrated unified head log-odds on C1 val: "
+                f"T_u = {u_t:.4f}, b_u = {u_b:+.4f}"
+            )
+            best_val_diag["temperature"] = float(u_t)
+            best_val_diag["calibration_bias"] = float(u_b)
+            return model, 1.0, 0.0, best_val_diag, ood_estimator
+        else:
+            temperature, cal_bias = fit_platt_calibration(val_det["logits"], val_y)
+            print(
+                f"  [Fold {fold_idx}] Calibrated post-hoc Platt scaling: "
+                f"T = {temperature:.4f}, b = {cal_bias:+.4f}"
+            )
+
     best_val_diag["temperature"] = float(temperature)
     best_val_diag["calibration_bias"] = float(cal_bias)
-    return model, temperature, cal_bias, best_val_diag
+    return model, temperature, cal_bias, best_val_diag, ood_estimator
 
 
 def main() -> None:
@@ -562,6 +783,18 @@ def main() -> None:
         help="Optional Rice residue/segment HDF5 caches aligned 1-to-1 with --residue_h5",
     )
     parser.add_argument(
+        "--pair_prior_h5",
+        default=None,
+        nargs="+",
+        help="One or more compact PPLM pair-prior HDF5 caches for unified_plant_ppi",
+    )
+    parser.add_argument(
+        "--anchor_mode",
+        default=None,
+        choices=["ood_gated", "bounded_residual", "feature_fusion_only"],
+        help="Override model anchor_mode for unified_plant_ppi ablations",
+    )
+    parser.add_argument(
         "--max_tokens",
         type=int,
         default=None,
@@ -593,14 +826,21 @@ def main() -> None:
     rice_emb_paths = _flatten_path_args(args.rice_embeddings)
     h5_paths = _flatten_path_args(args.residue_h5)
     rice_h5_paths = _flatten_path_args(args.rice_residue_h5)
+    prior_h5_paths = _flatten_path_args(args.pair_prior_h5)
 
     if not emb_paths and not h5_paths:
         parser.error("Must specify either --embeddings (.pkl) or --residue_h5 (.h5).")
 
-    input_mode = "residue" if h5_paths else "pooled"
-
     with open(args.model, "r", encoding="utf-8") as f:
         model_cfg = yaml.safe_load(f)
+
+    model_name = model_cfg["model"]["name"]
+    if h5_paths and (prior_h5_paths or model_name.lower() == "unified_plant_ppi"):
+        input_mode = "unified"
+    elif h5_paths:
+        input_mode = "residue"
+    else:
+        input_mode = "pooled"
 
     train_cfg = dict(model_cfg.get("training", {}))
     if args.epochs is not None:
@@ -618,7 +858,9 @@ def main() -> None:
 
     resolved_train = {
         "epochs": int(train_cfg.get("epochs", 40)),
-        "batch_size": int(train_cfg.get("batch_size", 128 if input_mode == "residue" else 256)),
+        "batch_size": int(
+            train_cfg.get("batch_size", 128 if input_mode in ("residue", "unified") else 256)
+        ),
         "lr": float(train_cfg.get("lr", 1e-3)),
         "weight_decay": float(train_cfg.get("weight_decay", 1e-4)),
         "warmup_epochs": int(train_cfg.get("warmup_epochs", 0)),
@@ -633,6 +875,7 @@ def main() -> None:
         "calibrate_temperature": bool(train_cfg.get("calibrate_temperature", False)),
         "amp_dtype": str(train_cfg.get("amp_dtype", "fp32")),
         "loss": train_cfg.get("loss", "bce"),
+        "ood": train_cfg.get("ood"),
         "embedding_stats": args.stats or train_cfg.get("embedding_stats"),
         "max_tokens": args.max_tokens or train_cfg.get("max_tokens"),
     }
@@ -643,7 +886,7 @@ def main() -> None:
     print(f"=== PlantPPI Training: {args.exp_name} (mode={input_mode}, device={device}) ===")
     splits = load_dataset_suite(args.dataset)
 
-    if input_mode == "residue":
+    if input_mode in ("residue", "unified"):
         needed_prots = sorted(
             {p1 for pairs in splits.values() for p1, _, _ in pairs}
             | {p2 for pairs in splits.values() for _, p2, _ in pairs}
@@ -661,17 +904,27 @@ def main() -> None:
             stats=resolved_train["embedding_stats"],
         )
 
+    prior_map = None
+    inter_dim = 1320
+    if prior_h5_paths:
+        prior_map, inter_dim = load_pair_prior_h5(prior_h5_paths)
+        print(f"Loaded {len(prior_map):,} paired PPLM priors (inter_dim={inter_dim})")
+
     total_embed_dim = int(sum(modality_dims))
     print(
         f"Loaded {len(feature_dict):,} protein representations | "
         f"modality_dims={modality_dims} (total={total_embed_dim})"
     )
 
-    model_name = model_cfg["model"]["name"]
+    raw_model_kwargs = dict(model_cfg["model"].get("kwargs", {}))
+    if args.anchor_mode is not None:
+        raw_model_kwargs["anchor_mode"] = args.anchor_mode
+
     model_kwargs = _resolve_model_kwargs(
-        model_cfg["model"].get("kwargs", {}),
+        raw_model_kwargs,
         total_embed_dim=total_embed_dim,
         modality_dims=modality_dims,
+        inter_dim=inter_dim if input_mode == "unified" else None,
     )
 
     run_dir = create_run_dir(args.exp_name, base_dir=args.output_root)
@@ -683,6 +936,7 @@ def main() -> None:
         "rice_embeddings": rice_emb_paths,
         "residue_h5": h5_paths,
         "rice_residue_h5": rice_h5_paths,
+        "pair_prior_h5": prior_h5_paths,
         "modality_dims": modality_dims,
         "model": {"name": model_name, "kwargs": model_kwargs},
         "training": resolved_train,
@@ -707,11 +961,11 @@ def main() -> None:
         else (torch.float16 if amp_dtype_str == "fp16" else None)
     )
 
-    trained_models: List[Tuple[nn.Module, float, float]] = []
+    trained_models: List[Tuple[nn.Module, float, float, Optional[ProteinOODTrustEstimator]]] = []
     fold_diagnostics: List[Dict[str, float]] = []
     for f_idx, fold in enumerate(folds):
         seed_everything(resolved_train["seed"] + f_idx)
-        model, temp, cal_bias, diag = train_single_fold(
+        model, temp, cal_bias, diag, ood_est = train_single_fold(
             fold_idx=f_idx,
             fold=fold,
             feature_dict=feature_dict,
@@ -721,8 +975,10 @@ def main() -> None:
             model_kwargs=model_kwargs,
             train_cfg=resolved_train,
             device=device,
+            prior_map=prior_map,
+            inter_dim=inter_dim,
         )
-        trained_models.append((model, temp, cal_bias))
+        trained_models.append((model, temp, cal_bias, ood_est))
         fold_diagnostics.append(diag)
         if len(folds) == 1:
             ckpt_path = Path(run_dir) / "best_model.pt"
@@ -740,8 +996,10 @@ def main() -> None:
 
         fold_probs = []
         fold_gp_vars = []
-        for model, temp, cal_bias in trained_models:
-            logits, gp_var = predict_logits(
+        fold_ood_dists = []
+        fold_gammas = []
+        for model, temp, cal_bias, ood_est in trained_models:
+            det = predict_logits(
                 model,
                 covered,
                 feature_dict,
@@ -749,10 +1007,18 @@ def main() -> None:
                 input_mode=input_mode,
                 symmetric=resolved_train["symmetric_eval"],
                 amp_dtype=eval_amp_dtype,
+                prior_map=prior_map,
+                inter_dim=inter_dim,
+                ood_estimator=ood_est,
+                return_details=True,
             )
-            fold_probs.append(logits_to_proba(logits, temperature=temp, bias=cal_bias))
-            if gp_var is not None:
-                fold_gp_vars.append(gp_var)
+            fold_probs.append(logits_to_proba(det["logits"], temperature=temp, bias=cal_bias))
+            if det["gp_var_mean"] is not None:
+                fold_gp_vars.append(det["gp_var_mean"])
+            if det["ood_dist_mean"] is not None:
+                fold_ood_dists.append(det["ood_dist_mean"])
+            if det["trust_gamma_mean"] is not None:
+                fold_gammas.append(det["trust_gamma_mean"])
         scores = np.mean(fold_probs, axis=0)
 
         y_true = np.array([lbl for _, _, lbl in covered])
@@ -761,6 +1027,10 @@ def main() -> None:
 
         if fold_gp_vars:
             m["gp_variance_mean"] = float(np.mean(fold_gp_vars))
+        if fold_ood_dists:
+            m["mean_ood_dist"] = float(np.mean(fold_ood_dists))
+        if fold_gammas:
+            m["mean_trust_gamma"] = float(np.mean(fold_gammas))
 
         if split_name in ("c2_test", "c1_train"):
             deg_diag = compute_degree_shortcut_spearman(covered, scores, c1_degree_stats)
@@ -788,9 +1058,14 @@ def main() -> None:
             if "gp_variance_mean" in m
             else ""
         )
+        ood_note = (
+            f" | OOD_d: {m['mean_ood_dist']:.4f} | Gamma: {m['mean_trust_gamma']:.3f}"
+            if "mean_trust_gamma" in m
+            else ""
+        )
         print(
             f"  {split_name:<10} | AUPRC: {m['AUPRC']:.4f} | AUROC: {m['AUROC']:.4f} "
-            f"| F1: {m['F1_Score']:.4f}{deg_note}{var_note}"
+            f"| F1: {m['F1_Score']:.4f}{deg_note}{var_note}{ood_note}"
         )
 
     save_metrics(run_dir, metrics_by_split)

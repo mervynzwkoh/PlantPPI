@@ -210,7 +210,7 @@ def test_phase2_train_single_fold_end_to_end(model_name, model_kwargs, loss_cfg)
         "amp_dtype": "fp32",
         "loss": loss_cfg,
     }
-    model, temp, bias, diag = train_single_fold(
+    model, temp, bias, diag, _ = train_single_fold(
         fold_idx=0,
         fold=fold,
         feature_dict=res_dict,

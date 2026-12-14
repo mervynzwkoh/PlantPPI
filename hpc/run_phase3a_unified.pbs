@@ -1,0 +1,119 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Template: Phase 3A Unified Dual-Pathway Architecture Benchmark Suite
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+#
+# Runs 5-fold protein_disjoint CV for `UnifiedPlantPPI` (Phase 2 Contact-Motif BAN
+# + PPLM 660-head Inter-Chain Attention + C1-Only Unsupervised OOD Trust Gate):
+#   1. p3_unified_ood_deeparappi          (anchor_mode=ood_gated)
+#   2. p3_unified_residual_deeparappi     (anchor_mode=bounded_residual ablation)
+#   3. p3_unified_fusion_only_deeparappi  (anchor_mode=feature_fusion_only ablation)
+#   4. p3_unified_ood_esmarappi           (anchor_mode=ood_gated on ESMAraPPI)
+#
+# Parameterized by BACKBONE_SET (default: `all3`; override `-v BACKBONE_SET=esmc_prostt5`
+# depending on your Phase 2.5 winner!).
+# ==============================================================================
+#PBS -N plantppi_p3_unified
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=08:00:00
+#PBS -j oe
+#PBS -o logs/plantppi_phase3a_unified.log
+
+set -e
+
+if [ -d "$PBS_O_WORKDIR/scripts" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/scripts" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+mkdir -p logs runs/phase3
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+PLM_DIR="${PLM_DIR:-features/plm}"
+PRIOR_DIR="${PRIOR_DIR:-features/pplm_prior}"
+OUT_ROOT="${OUT_ROOT:-runs/phase3}"
+N_FOLDS="${N_FOLDS:-5}"
+BACKBONE_SET="${BACKBONE_SET:-all3}"
+
+ESM2_ARA="${PLM_DIR}/esm2_650m_ara_tok64.h5"
+ESM2_RICE="${PLM_DIR}/esm2_650m_rice_tok64.h5"
+ESMC_ARA="${PLM_DIR}/esmc_600m_ara_tok64.h5"
+ESMC_RICE="${PLM_DIR}/esmc_600m_rice_tok64.h5"
+PROST_ARA="${PLM_DIR}/prostt5_ara_tok64.h5"
+PROST_RICE="${PLM_DIR}/prostt5_rice_tok64.h5"
+
+if [ "$BACKBONE_SET" = "esmc_prostt5" ]; then
+    ARA_H5="${ESMC_ARA},${PROST_ARA}"
+    RICE_H5="${ESMC_RICE},${PROST_RICE}"
+else
+    ARA_H5="${ESM2_ARA},${ESMC_ARA},${PROST_ARA}"
+    RICE_H5="${ESM2_RICE},${ESMC_RICE},${PROST_RICE}"
+fi
+
+DEEP_PRIORS="${PRIOR_DIR}/deeparappi_c1_train.h5,${PRIOR_DIR}/deeparappi_c2_test.h5,${PRIOR_DIR}/deeparappi_c3_test.h5,${PRIOR_DIR}/deeparappi_rice_test.h5"
+ESM_PRIORS="${PRIOR_DIR}/esmarappi_c1_train.h5,${PRIOR_DIR}/esmarappi_c2_test.h5,${PRIOR_DIR}/esmarappi_c3_test.h5"
+
+run_unified() {
+    local suite_cfg="$1"
+    local exp_name="$2"
+    local anchor_mode="$3"
+    local priors="$4"
+    local rice_h5="$5"
+
+    echo "------------------------------------------------------------------"
+    echo "Running Phase 3A Unified (${BACKBONE_SET}, ${anchor_mode}): ${exp_name}"
+    echo "------------------------------------------------------------------"
+    local cmd=(
+        python -u scripts/train.py
+        --dataset "$suite_cfg"
+        --model configs/models/unified_plant_ppi.yaml
+        --residue_h5 "$ARA_H5"
+        --pair_prior_h5 "$priors"
+        --anchor_mode "$anchor_mode"
+        --n_folds "$N_FOLDS"
+        --output_root "$OUT_ROOT"
+        --exp_name "$exp_name"
+        --gpu_id 0
+    )
+    if [ -n "$rice_h5" ]; then
+        cmd+=(--rice_residue_h5 "$rice_h5")
+    fi
+    "${cmd[@]}"
+}
+
+# --- DeepAraPPI: OOD-Gated Primary + Controlled Ablations ---
+run_unified configs/datasets/deeparappi.yaml "p3_unified_ood_${BACKBONE_SET}_deeparappi" \
+    "ood_gated" "$DEEP_PRIORS" "$RICE_H5"
+
+run_unified configs/datasets/deeparappi.yaml "p3_unified_residual_${BACKBONE_SET}_deeparappi" \
+    "bounded_residual" "$DEEP_PRIORS" "$RICE_H5"
+
+run_unified configs/datasets/deeparappi.yaml "p3_unified_fusion_${BACKBONE_SET}_deeparappi" \
+    "feature_fusion_only" "$DEEP_PRIORS" "$RICE_H5"
+
+# --- ESMAraPPI: OOD-Gated Primary ---
+run_unified configs/datasets/esmarappi.yaml "p3_unified_ood_${BACKBONE_SET}_esmarappi" \
+    "ood_gated" "$ESM_PRIORS" ""
+
+echo "=== Generating Phase 3A Pareto Leaderboard ==="
+python -u scripts/compare_runs.py \
+    --runs_dir "$OUT_ROOT" \
+    --output_csv "${OUT_ROOT}/phase3_pareto_summary.csv" \
+    --output_md "${OUT_ROOT}/phase3_pareto_summary.md"
+
+echo "=== Generating Master Cross-Phase Pareto Leaderboard (Phases 1-3) ==="
+python -u scripts/compare_runs.py \
+    --runs_dir runs/phase1_5fold runs/phase2 runs/phase2_5 "$OUT_ROOT" \
+    --output_csv "${OUT_ROOT}/master_pareto_summary.csv" \
+    --output_md "${OUT_ROOT}/master_pareto_summary.md"
