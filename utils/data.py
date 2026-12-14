@@ -444,10 +444,11 @@ def load_residue_h5_store(
         common &= set(d.keys())
 
     merged: Dict[str, torch.Tensor] = {}
-    for prot in common:
-        tensors = [d[prot] for d in per_backbone]
+    for prot in sorted(common):
+        tensors = [d.pop(prot) for d in per_backbone]
         min_l = min(t.shape[0] for t in tensors)
         merged[prot] = torch.cat([t[:min_l] for t in tensors], dim=-1)
+    per_backbone.clear()
     return merged, modality_dims
 
 

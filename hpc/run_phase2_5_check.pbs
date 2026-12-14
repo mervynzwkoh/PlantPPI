@@ -1,0 +1,139 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Template: Phase 2.5 Multi-Stream `all3` & Hybrid Contact-Motif Check
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+#
+# Runs 6 focused 5-fold protein_disjoint experiments (~4.5-5.5h total, safely
+# inside 8h walltime) + 2 zero-cost leakage-free probability ensembles:
+#   DeepAraPPI (C1 -> C2, C3, Rice):
+#     1. p2_5_ban_esm2_prostt5_deeparappi     (residue_ban_contact, ESM-2 + ProstT5)
+#     2. p2_5_ban_all3_deeparappi             (residue_ban_contact, ESM-2 + ESM-C + ProstT5)
+#     3. p2_5_motifcnn_all3_deeparappi        (multiscale_motif_cnn, ESM-2 + ESM-C + ProstT5)
+#     4. p2_5_hybrid_all3_deeparappi          (ban_motif_hybrid, ESM-2 + ESM-C + ProstT5)
+#   ESMAraPPI (C1 -> C2, C3):
+#     5. p2_5_ban_all3_esmarappi              (residue_ban_contact, ESM-2 + ESM-C + ProstT5)
+#     6. p2_5_hybrid_all3_esmarappi           (ban_motif_hybrid, ESM-2 + ESM-C + ProstT5)
+#   Leakage-free calibrated ensembles:
+#     7. p2_5_ens_all3_deeparappi             (equal-weight BAN + MotifCNN + Hybrid)
+#     8. p2_5_ens_all3_esmarappi              (equal-weight BAN + Hybrid)
+#
+# All outputs isolate cleanly under `runs/phase2_5/` and PBS logs write to
+# `logs/plantppi_phase2_5.log`.
+# ==============================================================================
+#PBS -N plantppi_p2_5
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=08:00:00
+#PBS -j oe
+#PBS -o logs/plantppi_phase2_5.log
+
+set -e
+
+if [ -d "$PBS_O_WORKDIR/scripts" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/scripts" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+mkdir -p logs runs/phase2_5
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+PLM_DIR="${PLM_DIR:-features/plm}"
+OUT_ROOT="${OUT_ROOT:-runs/phase2_5}"
+N_FOLDS="${N_FOLDS:-5}"
+
+ESM2_ARA_H5="${PLM_DIR}/esm2_650m_ara_tok64.h5"
+ESM2_RICE_H5="${PLM_DIR}/esm2_650m_rice_tok64.h5"
+ESMC_ARA_H5="${PLM_DIR}/esmc_600m_ara_tok64.h5"
+ESMC_RICE_H5="${PLM_DIR}/esmc_600m_rice_tok64.h5"
+PROST_ARA_H5="${PLM_DIR}/prostt5_ara_tok64.h5"
+PROST_RICE_H5="${PLM_DIR}/prostt5_rice_tok64.h5"
+
+ALL3_ARA="${ESM2_ARA_H5},${ESMC_ARA_H5},${PROST_ARA_H5}"
+ALL3_RICE="${ESM2_RICE_H5},${ESMC_RICE_H5},${PROST_RICE_H5}"
+
+run_p25_exp() {
+    local suite_cfg="$1"
+    local model_cfg="$2"
+    local exp_name="$3"
+    local ara_h5="$4"
+    local rice_h5="$5"
+
+    echo "------------------------------------------------------------------"
+    echo "Running Phase 2.5 (${N_FOLDS}-fold): ${exp_name}"
+    echo "------------------------------------------------------------------"
+    local cmd=(
+        python -u scripts/train.py
+        --dataset "$suite_cfg"
+        --model "$model_cfg"
+        --residue_h5 "$ara_h5"
+        --n_folds "$N_FOLDS"
+        --output_root "$OUT_ROOT"
+        --exp_name "$exp_name"
+        --gpu_id 0
+    )
+    if [ -n "$rice_h5" ]; then
+        cmd+=(--rice_residue_h5 "$rice_h5")
+    fi
+    "${cmd[@]}"
+}
+
+# --- 1. DeepAraPPI (C1 -> C2, C3, Rice) ---
+run_p25_exp configs/datasets/deeparappi.yaml configs/models/residue_ban_contact.yaml \
+    p2_5_ban_esm2_prostt5_deeparappi "${ESM2_ARA_H5},${PROST_ARA_H5}" "${ESM2_RICE_H5},${PROST_RICE_H5}"
+
+run_p25_exp configs/datasets/deeparappi.yaml configs/models/residue_ban_contact.yaml \
+    p2_5_ban_all3_deeparappi "$ALL3_ARA" "$ALL3_RICE"
+
+run_p25_exp configs/datasets/deeparappi.yaml configs/models/multiscale_motif_cnn.yaml \
+    p2_5_motifcnn_all3_deeparappi "$ALL3_ARA" "$ALL3_RICE"
+
+run_p25_exp configs/datasets/deeparappi.yaml configs/models/ban_motif_hybrid.yaml \
+    p2_5_hybrid_all3_deeparappi "$ALL3_ARA" "$ALL3_RICE"
+
+# --- 2. ESMAraPPI (C1 -> C2, C3) ---
+run_p25_exp configs/datasets/esmarappi.yaml configs/models/residue_ban_contact.yaml \
+    p2_5_ban_all3_esmarappi "$ALL3_ARA" ""
+
+run_p25_exp configs/datasets/esmarappi.yaml configs/models/ban_motif_hybrid.yaml \
+    p2_5_hybrid_all3_esmarappi "$ALL3_ARA" ""
+
+# --- 3. Leakage-Free Equal-Weight Probability Ensembles ---
+python -u scripts/ensemble_runs.py \
+    --run_dirs \
+        "${OUT_ROOT}/p2_5_ban_all3_deeparappi" \
+        "${OUT_ROOT}/p2_5_motifcnn_all3_deeparappi" \
+        "${OUT_ROOT}/p2_5_hybrid_all3_deeparappi" \
+    --blend_mode prob \
+    --output_root "$OUT_ROOT" \
+    --exp_name p2_5_ens_all3_deeparappi
+
+python -u scripts/ensemble_runs.py \
+    --run_dirs \
+        "${OUT_ROOT}/p2_5_ban_all3_esmarappi" \
+        "${OUT_ROOT}/p2_5_hybrid_all3_esmarappi" \
+    --blend_mode prob \
+    --output_root "$OUT_ROOT" \
+    --exp_name p2_5_ens_all3_esmarappi
+
+# --- 4. Consolidated Leaderboards ---
+echo "=== Generating Phase 2.5 Pareto Summary ==="
+python -u scripts/compare_runs.py \
+    --runs_dir "$OUT_ROOT" \
+    --output_csv "${OUT_ROOT}/phase2_5_pareto_summary.csv" \
+    --output_md "${OUT_ROOT}/phase2_5_pareto_summary.md"
+
+echo "=== Generating Combined Phase 2 + Phase 2.5 Leaderboard ==="
+python -u scripts/compare_runs.py \
+    --runs_dir runs/phase2 "$OUT_ROOT" \
+    --output_csv "${OUT_ROOT}/phase2_and_2_5_summary.csv" \
+    --output_md "${OUT_ROOT}/phase2_and_2_5_summary.md"

@@ -39,7 +39,8 @@ def _make_padded_pair_batch(
 
 
 @pytest.mark.parametrize(
-    "model_name", ["residue_ban_contact", "tuna_sngp", "multiscale_motif_cnn"]
+    "model_name",
+    ["residue_ban_contact", "tuna_sngp", "multiscale_motif_cnn", "ban_motif_hybrid"],
 )
 def test_phase2_models_strict_symmetry_and_padding_invariance(model_name):
     from models import build_model, list_models
@@ -54,6 +55,17 @@ def test_phase2_models_strict_symmetry_and_padding_invariance(model_name):
         extra.update({"num_heads": 4, "head_dim": 8, "clf_hidden_dim": 16})
     elif model_name == "multiscale_motif_cnn":
         extra.update({"kernels": (3, 5, 7), "num_blocks": 1, "bilinear_rank": 16, "clf_hidden_dim": 16})
+    elif model_name == "ban_motif_hybrid":
+        extra.update(
+            {
+                "kernels": (3, 5, 7),
+                "num_motif_blocks": 1,
+                "num_heads": 4,
+                "head_dim": 8,
+                "bilinear_rank": 16,
+                "clf_hidden_dim": 16,
+            }
+        )
 
     model = build_model(
         model_name,
@@ -298,3 +310,61 @@ def test_phase2_residue_h5_cli_smoke(tmp_path):
     assert (rdir / "best_model_fold1.pt").exists()
     metrics = json.loads((rdir / "metrics.json").read_text(encoding="utf-8"))
     assert "gp_variance_mean" in metrics["rice_test"]
+
+
+def test_ensemble_runs_cli_smoke(tmp_path):
+    r1 = tmp_path / "m1"
+    r2 = tmp_path / "m2"
+    r1.mkdir()
+    r2.mkdir()
+    for rd, scores_c2, scores_rice in [
+        (r1, [0.9, 0.2, 0.8, 0.1], [0.7, 0.3, 0.6, 0.2]),
+        (r2, [0.8, 0.3, 0.9, 0.2], [0.8, 0.2, 0.7, 0.1]),
+    ]:
+        (rd / "config.yaml").write_text(
+            yaml.safe_dump({"dataset": "configs/datasets/deeparappi.yaml", "model": {"name": rd.name}}),
+            encoding="utf-8",
+        )
+        (rd / "c2_test_scores.csv").write_text(
+            "pair_id,pred_score,true_label\n"
+            + "\n".join(
+                f"A{i}-B{i},{s},{1 if i % 2 == 0 else 0}"
+                for i, s in enumerate(scores_c2)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (rd / "rice_test_scores.csv").write_text(
+            "pair_id,pred_score,true_label\n"
+            + "\n".join(
+                f"RA{i}-RB{i},{s},{1 if i % 2 == 0 else 0}"
+                for i, s in enumerate(scores_rice)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    out_root = tmp_path / "ens_runs"
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "ensemble_runs.py"),
+            "--run_dirs",
+            str(r1),
+            str(r2),
+            "--blend_mode",
+            "prob",
+            "--output_root",
+            str(out_root),
+            "--exp_name",
+            "ens_smoke",
+        ],
+        check=True,
+    )
+    edir = out_root / "ens_smoke"
+    assert (edir / "metrics.json").exists()
+    assert (edir / "c2_test_scores.csv").exists()
+    assert (edir / "rice_test_scores.csv").exists()
+    metrics = json.loads((edir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["c2_test"]["AUPRC"] == pytest.approx(1.0)
+    assert metrics["rice_test"]["AUPRC"] == pytest.approx(1.0)
