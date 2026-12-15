@@ -15,7 +15,7 @@
 #PBS -P personal-e0969134
 #PBS -q normal
 #PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
-#PBS -l walltime=08:00:00
+#PBS -l walltime=12:00:00
 #PBS -j oe
 #PBS -o logs/plantppi_extract_pplm_prior.log
 
@@ -48,13 +48,15 @@ extract_split() {
     local out_h5="$2"
     local seq_db="$3"
     local pkl_sub="$4"
+    local min_auprc="${5:-0.0}"
 
     local cmd=(
         python -u scripts/extract_pplm_prior.py
         --input "$tsv"
         --output "$out_h5"
         --seq_db "$seq_db"
-        --amp_dtype bf16
+        --amp_dtype fp32
+        --min_sanity_auprc "$min_auprc"
         --resume
         --gpu_id 0
     )
@@ -65,16 +67,16 @@ extract_split() {
     "${cmd[@]}"
 }
 
-# DeepAraPPI splits (C1, C2, C3, Rice)
-extract_split data/deeparappi/rice_test.tsv "${OUT_DIR}/deeparappi_rice_test.h5" "$RICE_SEQ" "DeepAraPPI_Rice"
-extract_split data/deeparappi/c1_train.tsv  "${OUT_DIR}/deeparappi_c1_train.h5"  "$ARA_SEQ"  "DeepAraPPI_C1"
-extract_split data/deeparappi/c3_test.tsv   "${OUT_DIR}/deeparappi_c3_test.h5"   "$ARA_SEQ"  "DeepAraPPI_C3"
-extract_split data/deeparappi/c2_test.tsv   "${OUT_DIR}/deeparappi_c2_test.h5"   "$ARA_SEQ"  "DeepAraPPI_C2"
+# DeepAraPPI splits (Rice runs first as a ~10 min sanity gate expecting ~0.4297 AUPRC)
+extract_split data/deeparappi/rice_test.tsv "${OUT_DIR}/deeparappi_rice_test.h5" "$RICE_SEQ" "DeepAraPPI_Rice" "0.40"
+extract_split data/deeparappi/c1_train.tsv  "${OUT_DIR}/deeparappi_c1_train.h5"  "$ARA_SEQ"  "DeepAraPPI_C1"   "0.55"
+extract_split data/deeparappi/c3_test.tsv   "${OUT_DIR}/deeparappi_c3_test.h5"   "$ARA_SEQ"  "DeepAraPPI_C3"   "0.50"
+extract_split data/deeparappi/c2_test.tsv   "${OUT_DIR}/deeparappi_c2_test.h5"   "$ARA_SEQ"  "DeepAraPPI_C2"   "0.50"
 
 # ESMAraPPI splits (C1, C2, C3)
-extract_split data/esmarappi/c1_train.tsv   "${OUT_DIR}/esmarappi_c1_train.h5"   "$ARA_SEQ"  "ESMAraPPI_C1"
-extract_split data/esmarappi/c3_test.tsv    "${OUT_DIR}/esmarappi_c3_test.h5"    "$ARA_SEQ"  "ESMAraPPI_C3"
-extract_split data/esmarappi/c2_test.tsv    "${OUT_DIR}/esmarappi_c2_test.h5"    "$ARA_SEQ"  "ESMAraPPI_C2"
+extract_split data/esmarappi/c1_train.tsv   "${OUT_DIR}/esmarappi_c1_train.h5"   "$ARA_SEQ"  "ESMAraPPI_C1"    "0.45"
+extract_split data/esmarappi/c3_test.tsv    "${OUT_DIR}/esmarappi_c3_test.h5"    "$ARA_SEQ"  "ESMAraPPI_C3"    "0.50"
+extract_split data/esmarappi/c2_test.tsv    "${OUT_DIR}/esmarappi_c2_test.h5"    "$ARA_SEQ"  "ESMAraPPI_C2"    "0.45"
 
 echo "=== All compact PPLM prior HDF5 caches ready in ${OUT_DIR}/ ==="
 ls -lh "${OUT_DIR}"/*.h5

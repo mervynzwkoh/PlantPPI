@@ -10,7 +10,7 @@
 #PBS -P personal-e0969134
 #PBS -q normal
 #PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
-#PBS -l walltime=08:00:00
+#PBS -l walltime=12:00:00
 #PBS -j oe
 #PBS -o logs/plantppi_phase3a_pplm_lora.log
 

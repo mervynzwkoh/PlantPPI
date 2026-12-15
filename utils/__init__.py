@@ -19,7 +19,10 @@ from utils.data import (
     resolve_sequence,
 )
 from utils.metrics import DEEPARAPPI_BASELINES, ESMARAPPI_BASELINES, compute_metrics
-from utils.ood import ProteinOODTrustEstimator
+try:
+    from utils.ood import ProteinOODTrustEstimator
+except ImportError:  # pragma: no cover - optional when torch is absent
+    ProteinOODTrustEstimator = None  # type: ignore[assignment]
 from utils.runs import create_run_dir, save_config, save_metrics, save_predictions
 from utils.splits import (
     compute_degree_shortcut_spearman,

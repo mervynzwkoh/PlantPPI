@@ -15,8 +15,8 @@ Supports TWO modes:
   1. `--from_pkl_dir <dir>` (FAST): Converts an existing `pplm_training/extract_features.py`
      `.pkl` directory by scoring with frozen `external/PPLM/weights/ppi_models.pkl` in batches.
   2. `--from_sequences`: Runs frozen `external/PPLM/weights/pplm_t33_650M.pt` + `ppi_models.pkl`
-     directly from sequence DBs with proportional cropping (`LA + LB <= 1020`), `bf16` AMP,
-     and `--resume` support.
+     directly from sequence DBs with proportional cropping (`LA + LB <= 1020`), exact FP32
+     precision (required for PPLM's custom `RotaryEmbedding` `einsum`), and `--resume` support.
 """
 
 import argparse
@@ -198,6 +198,7 @@ def save_prior_h5(
     mean_inter: np.ndarray,
     zs_prob_mean: np.ndarray,
     zs_prob_max: np.ndarray,
+    amp_dtype_name: str = "fp32",
 ) -> None:
     import h5py
 
@@ -209,6 +210,8 @@ def save_prior_h5(
     tmp_path = output_path + ".tmp"
     dt_str = h5py.string_dtype(encoding="utf-8")
     with h5py.File(tmp_path, "w") as hf:
+        hf.attrs["amp_dtype"] = str(amp_dtype_name)
+        hf.attrs["extractor_version"] = 2
         hf.create_dataset("pair_ids", data=np.array(pair_ids, dtype=object), dtype=dt_str)
         hf.create_dataset(
             "max_inter_attn", data=max_inter.astype(np.float16), compression="lzf"
@@ -223,13 +226,24 @@ def save_prior_h5(
     os.replace(tmp_path, output_path)
 
 
-def load_existing_prior_h5(path: str) -> Dict[str, Tuple[np.ndarray, np.ndarray, float, float]]:
+def load_existing_prior_h5(
+    path: str, expected_amp_dtype: Optional[str] = None
+) -> Dict[str, Tuple[np.ndarray, np.ndarray, float, float]]:
     import h5py
 
     cached: Dict[str, Tuple[np.ndarray, np.ndarray, float, float]] = {}
     if not os.path.exists(path):
         return cached
     with h5py.File(path, "r") as hf:
+        stored_amp = hf.attrs.get("amp_dtype", None)
+        if isinstance(stored_amp, (bytes, bytearray)):
+            stored_amp = stored_amp.decode("utf-8")
+        if expected_amp_dtype is not None and stored_amp != expected_amp_dtype:
+            print(
+                f"WARNING: Ignoring stale cache {path} (stored amp_dtype={stored_amp!r}, "
+                f"expected {expected_amp_dtype!r}); re-extracting cleanly."
+            )
+            return {}
         pids = hf["pair_ids"][:]
         mx = hf["max_inter_attn"][:]
         mn = hf["mean_inter_attn"][:]
@@ -270,10 +284,28 @@ def main() -> None:
     parser.add_argument("--max_pair_len", type=int, default=1020)
     parser.add_argument("--head_batch_size", type=int, default=256)
     parser.add_argument("--save_every", type=int, default=2000)
-    parser.add_argument("--amp_dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
+    parser.add_argument(
+        "--amp_dtype",
+        default="fp32",
+        choices=["fp32", "bf16", "fp16"],
+        help="Precision for PPLM forward pass (MUST be fp32; bf16/fp16 corrupts PPLM RotaryEmbedding einsum)",
+    )
+    parser.add_argument(
+        "--min_sanity_auprc",
+        type=float,
+        default=0.0,
+        help="Optional minimum zero-shot sanity AUPRC; raises RuntimeError if below threshold",
+    )
     parser.add_argument("--resume", action="store_true", default=False)
     parser.add_argument("--gpu_id", type=int, default=0)
     args = parser.parse_args()
+
+    if args.amp_dtype != "fp32":
+        print(
+            f"WARNING: --amp_dtype={args.amp_dtype} is NOT recommended for PPLM! "
+            "PyTorch AMP casts RotaryEmbedding's `einsum(t, inv_freq)` to low precision, "
+            "corrupting rotary phases past residue ~256 and degrading zero-shot AUPRC."
+        )
 
     device = torch.device(f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu")
     amp_dtype = (
@@ -283,9 +315,16 @@ def main() -> None:
     )
 
     pairs = load_pairs(args.input)
-    print(f"=== Extracting PPLM Prior: {args.input} ({len(pairs):,} pairs, device={device}) ===")
+    print(
+        f"=== Extracting PPLM Prior: {args.input} ({len(pairs):,} pairs, "
+        f"device={device}, amp_dtype={args.amp_dtype}) ==="
+    )
 
-    cached = load_existing_prior_h5(args.output) if args.resume else {}
+    cached = (
+        load_existing_prior_h5(args.output, expected_amp_dtype=args.amp_dtype)
+        if args.resume
+        else {}
+    )
     if cached:
         print(f"Resumed {len(cached):,} existing pairs from {args.output}")
 
@@ -311,6 +350,7 @@ def main() -> None:
                 np.stack(mn_l, axis=0),
                 np.asarray(pm_l, dtype=np.float32),
                 np.asarray(px_l, dtype=np.float32),
+                amp_dtype_name=args.amp_dtype,
             )
 
     todo = [
@@ -418,6 +458,12 @@ def main() -> None:
             f"Saved {len(y_true):,}/{len(pairs):,} pairs to {args.output} ({size_mb:.2f} MB) | "
             f"Zero-Shot Sanity -> AUPRC: {m['AUPRC']:.4f} | AUROC: {m['AUROC']:.4f} | F1: {m['F1_Score']:.4f}"
         )
+        if args.min_sanity_auprc > 0.0 and m["AUPRC"] < args.min_sanity_auprc:
+            raise RuntimeError(
+                f"Zero-shot sanity check FAILED on {args.input}: "
+                f"AUPRC={m['AUPRC']:.4f} < min_sanity_auprc={args.min_sanity_auprc:.4f}. "
+                "Aborting before extracting remaining splits!"
+            )
 
 
 if __name__ == "__main__":

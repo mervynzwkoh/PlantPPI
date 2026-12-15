@@ -25,7 +25,7 @@ from torch.nn.utils.parametrizations import spectral_norm
 from models import register_model
 from models.base import BasePPIModel
 from models.multiscale_motif_cnn import MultiKernelMotifBlock
-from models.residue_ban_contact import Symmetric2DPatchRefiner
+from models.residue_ban_contact import MaskedDepthwiseSeparableBlock, Symmetric2DPatchRefiner
 from models.spectral_bilinear import MultiModalityEncoder, SymmetricLockAndKeyBilinear
 from models.tuna_sngp import RandomFeatureGaussianProcess
 
@@ -52,6 +52,8 @@ class UnifiedPlantPPI(BasePPIModel):
         inter_dim: int = 1320,
         d_model: int = 256,
         inter_hidden_dim: int = 256,
+        encoder_type: str = "depthwise",
+        depthwise_kernels: Sequence[int] = (3, 5),
         kernels: Sequence[int] = (3, 7, 15),
         num_motif_blocks: int = 2,
         num_heads: int = 4,
@@ -72,6 +74,7 @@ class UnifiedPlantPPI(BasePPIModel):
     ) -> None:
         super().__init__()
         self.inter_dim = int(inter_dim)
+        self.encoder_type = str(encoder_type).lower()
         self.num_heads = int(num_heads)
         self.head_dim = int(head_dim)
         self.topk_patches = int(topk_patches)
@@ -81,13 +84,17 @@ class UnifiedPlantPPI(BasePPIModel):
         self.anchor_mode = str(anchor_mode).lower()
         self.residual_scale = float(residual_scale)
 
+        if self.encoder_type not in ("depthwise", "motif"):
+            raise ValueError(
+                f"Invalid encoder_type '{encoder_type}'. Choose from: depthwise, motif"
+            )
         if self.anchor_mode not in ("ood_gated", "bounded_residual", "feature_fusion_only"):
             raise ValueError(
                 f"Invalid anchor_mode '{anchor_mode}'. "
                 "Choose from: ood_gated, bounded_residual, feature_fusion_only"
             )
 
-        # --- Pathway 1: Multi-PLM Motif + Symmetric Contact-Patch BAN ---
+        # --- Pathway 1: Multi-PLM Contact-Patch BAN (Phase 2/2.5 Winner) ---
         self.token_encoder = MultiModalityEncoder(
             embed_dim=embed_dim,
             hidden_dim=d_model,
@@ -95,17 +102,41 @@ class UnifiedPlantPPI(BasePPIModel):
             dropout=dropout,
             use_sn=use_spectral_norm,
         )
-        self.motif_blocks = nn.ModuleList(
-            [
-                MultiKernelMotifBlock(
-                    d_model=d_model,
-                    kernels=kernels,
-                    dropout=dropout,
-                    use_sn=use_spectral_norm,
-                )
-                for _ in range(num_motif_blocks)
-            ]
-        )
+        if self.encoder_type == "depthwise":
+            self.seq_blocks = nn.ModuleList(
+                [
+                    MaskedDepthwiseSeparableBlock(
+                        d_model, kernel_size=int(k), dropout=dropout, use_sn=use_spectral_norm
+                    )
+                    for k in depthwise_kernels
+                ]
+            )
+            self.partner_gate = None
+            self.context_interaction = None
+            ctx_out_dim = d_model * 2 + 1
+        else:
+            self.seq_blocks = nn.ModuleList(
+                [
+                    MultiKernelMotifBlock(
+                        d_model=d_model,
+                        kernels=kernels,
+                        dropout=dropout,
+                        use_sn=use_spectral_norm,
+                    )
+                    for _ in range(num_motif_blocks)
+                ]
+            )
+            self.partner_gate = nn.Sequential(
+                nn.LayerNorm(d_model),
+                _maybe_sn(nn.Linear(d_model, d_model), use_spectral_norm),
+                nn.Sigmoid(),
+            )
+            self.context_interaction = SymmetricLockAndKeyBilinear(
+                dim=d_model,
+                bilinear_rank=bilinear_rank,
+                use_sn=use_spectral_norm,
+            )
+            ctx_out_dim = self.context_interaction.out_dim
         self.seq_norm = nn.LayerNorm(d_model)
 
         proj_dim = self.num_heads * self.head_dim
@@ -113,17 +144,6 @@ class UnifiedPlantPPI(BasePPIModel):
         self.k_proj = _maybe_sn(nn.Linear(d_model, proj_dim, bias=False), use_spectral_norm)
         self.log_scale = nn.Parameter(torch.full((1, self.num_heads, 1, 1), math.log(4.0)))
         self.patch_refiner = Symmetric2DPatchRefiner(self.num_heads, dropout=dropout * 0.5)
-
-        self.partner_gate = nn.Sequential(
-            nn.LayerNorm(d_model),
-            _maybe_sn(nn.Linear(d_model, d_model), use_spectral_norm),
-            nn.Sigmoid(),
-        )
-        self.context_interaction = SymmetricLockAndKeyBilinear(
-            dim=d_model,
-            bilinear_rank=bilinear_rank,
-            use_sn=use_spectral_norm,
-        )
 
         # --- Pathway 2: Paired Inter-Chain Attention Encoder ---
         self.inter_encoder = nn.Sequential(
@@ -139,9 +159,7 @@ class UnifiedPlantPPI(BasePPIModel):
         )
 
         # --- Unified Pair Latent & Dual Classifier + SNGP Epistemic Head ---
-        fused_in_dim = (
-            self.num_heads * 4 + self.context_interaction.out_dim + inter_hidden_dim
-        )
+        fused_in_dim = self.num_heads * 4 + ctx_out_dim + inter_hidden_dim
         self.pair_fusion = nn.Sequential(
             nn.LayerNorm(fused_in_dim),
             _maybe_sn(nn.Linear(fused_in_dim, gp_input_dim), use_spectral_norm),
@@ -176,7 +194,7 @@ class UnifiedPlantPPI(BasePPIModel):
 
     def _encode_chain(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         h = self.token_encoder(x) * mask.unsqueeze(-1).to(x.dtype)
-        for blk in self.motif_blocks:
+        for blk in self.seq_blocks:
             h = blk(h, mask)
         return self.seq_norm(h) * mask.unsqueeze(-1).to(x.dtype)
 
@@ -258,16 +276,22 @@ class UnifiedPlantPPI(BasePPIModel):
 
         patch_feats = torch.cat([max_pool, topk_patch, lse_pool, chain_pool], dim=-1)
 
-        # Contact-attended cross-gated interface summary
+        # Contact-attended interface summary (clean BAN context by default)
         attn_map = m_masked.mean(dim=1)
         w_a = F.softmax(attn_map.amax(dim=-1), dim=-1)
         w_b = F.softmax(attn_map.amax(dim=-2), dim=-1)
-        c_a = torch.bmm(w_a.unsqueeze(1), h_a.float()).squeeze(1).to(x_a.dtype)
-        c_b = torch.bmm(w_b.unsqueeze(1), h_b.float()).squeeze(1).to(x_b.dtype)
+        c_a = torch.bmm(w_a.unsqueeze(1), h_a.float()).squeeze(1)
+        c_b = torch.bmm(w_b.unsqueeze(1), h_b.float()).squeeze(1)
 
-        u_a = F.normalize(c_a * (0.5 + self.partner_gate(c_b)), p=2, dim=-1)
-        u_b = F.normalize(c_b * (0.5 + self.partner_gate(c_a)), p=2, dim=-1)
-        ctx_feat = self.context_interaction(u_a, u_b)
+        if self.encoder_type == "depthwise":
+            cos_c = F.cosine_similarity(c_a, c_b, dim=-1).unsqueeze(-1)
+            ctx_feat = torch.cat([c_a * c_b, (c_a - c_b).abs(), cos_c], dim=-1).to(x_a.dtype)
+        else:
+            c_a_t = c_a.to(x_a.dtype)
+            c_b_t = c_b.to(x_b.dtype)
+            u_a = F.normalize(c_a_t * (0.5 + self.partner_gate(c_b_t)), p=2, dim=-1)
+            u_b = F.normalize(c_b_t * (0.5 + self.partner_gate(c_a_t)), p=2, dim=-1)
+            ctx_feat = self.context_interaction(u_a, u_b)
 
         # Pathway 2: Paired inter-chain attention features (with dropout & fallback)
         if inter_feat is not None:

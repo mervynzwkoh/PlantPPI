@@ -19,4 +19,4 @@ training:
   val_fraction: 0.15
   max_pair_len: 1020
   seed: 42
-  amp_dtype: bf16
+  amp_dtype: fp32

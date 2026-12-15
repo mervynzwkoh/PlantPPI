@@ -169,7 +169,12 @@ def main() -> None:
     val_fraction = float(tcfg.get("val_fraction", 0.15))
     max_pair_len = int(tcfg.get("max_pair_len", 1020))
     seed = int(tcfg.get("seed", 42))
-    amp_dtype_str = str(tcfg.get("amp_dtype", "bf16")).lower()
+    amp_dtype_str = str(tcfg.get("amp_dtype", "fp32")).lower()
+    if amp_dtype_str != "fp32":
+        print(
+            f"WARNING: amp_dtype={amp_dtype_str} can corrupt PPLM RotaryEmbedding einsum; "
+            "recommended setting is amp_dtype: fp32."
+        )
 
     seed_everything(seed)
     device = torch.device(f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu")
@@ -244,6 +249,16 @@ def main() -> None:
 
     best_val_auprc = -1.0
     best_trainable = None
+
+    # Epoch-0 zero-shot sanity check before LoRA updates
+    val_eval_pairs = val_pairs[:4000] if len(val_pairs) > 4000 else val_pairs
+    init_cov, init_logits = evaluate_pairs_pplm_lora(
+        model, batch_converter, val_eval_pairs, seq_db, device, max_pair_len, amp_dtype
+    )
+    init_y = np.array([lbl for _, _, lbl in init_cov], dtype=int)
+    if len(init_y) > 0 and len(set(init_y.tolist())) == 2:
+        init_auprc = float(average_precision_score(init_y, logits_to_proba(init_logits)))
+        print(f"Epoch 00 (Zero-Shot Init) | Val AUPRC: {init_auprc:.4f}")
 
     for epoch in range(1, epochs + 1):
         model.train()

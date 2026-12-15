@@ -6,6 +6,8 @@ model:
     inter_dim: 1320
     d_model: 256
     inter_hidden_dim: 256
+    encoder_type: depthwise
+    depthwise_kernels: [3, 5]
     kernels: [3, 7, 15]
     num_motif_blocks: 2
     num_heads: 4

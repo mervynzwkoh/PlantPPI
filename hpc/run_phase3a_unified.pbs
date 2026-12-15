@@ -10,8 +10,8 @@
 #   3. p3_unified_fusion_only_deeparappi  (anchor_mode=feature_fusion_only ablation)
 #   4. p3_unified_ood_esmarappi           (anchor_mode=ood_gated on ESMAraPPI)
 #
-# Parameterized by BACKBONE_SET (default: `all3`; override `-v BACKBONE_SET=esmc_prostt5`
-# depending on your Phase 2.5 winner!).
+# Parameterized by BACKBONE_SET (default: `all3`; override `-v BACKBONE_SET=esm2_prostt5`
+# or `-v BACKBONE_SET=esmc_prostt5` to test Phase 2.5's top backbone combinations).
 # ==============================================================================
 #PBS -N plantppi_p3_unified
 #PBS -P personal-e0969134
@@ -56,6 +56,9 @@ PROST_RICE="${PLM_DIR}/prostt5_rice_tok64.h5"
 if [ "$BACKBONE_SET" = "esmc_prostt5" ]; then
     ARA_H5="${ESMC_ARA},${PROST_ARA}"
     RICE_H5="${ESMC_RICE},${PROST_RICE}"
+elif [ "$BACKBONE_SET" = "esm2_prostt5" ]; then
+    ARA_H5="${ESM2_ARA},${PROST_ARA}"
+    RICE_H5="${ESM2_RICE},${PROST_RICE}"
 else
     ARA_H5="${ESM2_ARA},${ESMC_ARA},${PROST_ARA}"
     RICE_H5="${ESM2_RICE},${ESMC_RICE},${PROST_RICE}"
