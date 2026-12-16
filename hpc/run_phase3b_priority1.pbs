@@ -1,0 +1,184 @@
+#!/bin/bash
+# ==============================================================================
+# PBS Job Template: Phase 3B Priority 1 — Phylogeny-Aware Sharpened OOD Gate
+#                   & Orthogonal Cross-Architecture Ensembles
+# NSCC ASPIRE 2A (NVIDIA A100 40GB)
+#
+# Stage 1 (~1 min): Leakage-free orthogonal ensembles of existing Phase 3A winners
+#   - p3b_ens_unified_all3_esm2_deeparappi     (all3 + esm2_prostt5)
+#   - p3b_ens_unified_plus_lora_deeparappi     (all3 + esm2_prostt5 + pplm_lora_fp32)
+#   - p3b_ens_unified_plus_lora_esmarappi      (all3 + esm2_prostt5 + pplm_lora_fp32)
+#
+# Stage 2 (~2-2.5 h): 5-fold CV `UnifiedPlantPPI` with Phylogeny-Aware OOD Gate
+#   (C1-standardized L2 ESM-only k=3 distance, excluding ProstT5 3Di from OOD shift,
+#    val_quantile=0.95, kappa=3.5, gamma_min=0.15 — strictly C1-only, zero Rice leakage):
+#   - p3b_unified_phylogate_all3_deeparappi
+#   - p3b_unified_phylogate_esm2_prostt5_deeparappi
+#   - p3b_unified_phylogate_all3_esmarappi
+#
+# Stage 3 (~1 min): Final Priority 1 ensembles (Phylogate Unified + PPLM-LoRA FP32)
+# ==============================================================================
+#PBS -N plantppi_p3b_p1
+#PBS -P personal-e0969134
+#PBS -q normal
+#PBS -l select=1:ncpus=8:ngpus=1:mem=64GB
+#PBS -l walltime=06:00:00
+#PBS -j oe
+#PBS -o logs/plantppi_phase3b_priority1.log
+
+set -e
+
+if [ -d "$PBS_O_WORKDIR/scripts" ]; then
+    cd "$PBS_O_WORKDIR"
+elif [ -d "$HOME/PlantPPI/scripts" ]; then
+    cd "$HOME/PlantPPI"
+fi
+
+mkdir -p logs runs/phase3b
+
+if [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniconda3/etc/profile.d/conda.sh"
+elif [ -f "$HOME/miniforge3/etc/profile.d/conda.sh" ]; then
+    source "$HOME/miniforge3/etc/profile.d/conda.sh"
+fi
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+conda activate plant_ppi
+
+PLM_DIR="${PLM_DIR:-features/plm}"
+PRIOR_DIR="${PRIOR_DIR:-features/pplm_prior}"
+OUT_ROOT="${OUT_ROOT:-runs/phase3b}"
+N_FOLDS="${N_FOLDS:-5}"
+
+ESM2_ARA="${PLM_DIR}/esm2_650m_ara_tok64.h5"
+ESM2_RICE="${PLM_DIR}/esm2_650m_rice_tok64.h5"
+ESMC_ARA="${PLM_DIR}/esmc_600m_ara_tok64.h5"
+ESMC_RICE="${PLM_DIR}/esmc_600m_rice_tok64.h5"
+PROST_ARA="${PLM_DIR}/prostt5_ara_tok64.h5"
+PROST_RICE="${PLM_DIR}/prostt5_rice_tok64.h5"
+
+ALL3_ARA="${ESM2_ARA},${ESMC_ARA},${PROST_ARA}"
+ALL3_RICE="${ESM2_RICE},${ESMC_RICE},${PROST_RICE}"
+ESM2P_ARA="${ESM2_ARA},${PROST_ARA}"
+ESM2P_RICE="${ESM2_RICE},${PROST_RICE}"
+
+DEEP_PRIORS="${PRIOR_DIR}/deeparappi_c1_train.h5,${PRIOR_DIR}/deeparappi_c2_test.h5,${PRIOR_DIR}/deeparappi_c3_test.h5,${PRIOR_DIR}/deeparappi_rice_test.h5"
+ESM_PRIORS="${PRIOR_DIR}/esmarappi_c1_train.h5,${PRIOR_DIR}/esmarappi_c2_test.h5,${PRIOR_DIR}/esmarappi_c3_test.h5"
+
+echo "=================================================================="
+echo "STAGE 1: Orthogonal Phase 3A Ensembles (Zero Retraining)"
+echo "=================================================================="
+
+if [ -d "runs/phase3/p3_unified_ood_all3_deeparappi" ] && [ -d "runs/phase3/p3_unified_ood_esm2_prostt5_deeparappi" ]; then
+    python -u scripts/ensemble_runs.py \
+        --run_dirs runs/phase3/p3_unified_ood_all3_deeparappi runs/phase3/p3_unified_ood_esm2_prostt5_deeparappi \
+        --blend_mode logit \
+        --dataset configs/datasets/deeparappi.yaml \
+        --output_root "$OUT_ROOT" \
+        --exp_name p3b_ens_p3a_unified_logit_deeparappi
+
+    if [ -d "runs/phase3/p3_pplm_lora_fp32_deeparappi" ]; then
+        python -u scripts/ensemble_runs.py \
+            --run_dirs runs/phase3/p3_unified_ood_all3_deeparappi runs/phase3/p3_unified_ood_esm2_prostt5_deeparappi runs/phase3/p3_pplm_lora_fp32_deeparappi \
+            --blend_mode logit \
+            --dataset configs/datasets/deeparappi.yaml \
+            --output_root "$OUT_ROOT" \
+            --exp_name p3b_ens_p3a_unified_plus_lora_logit_deeparappi
+
+        python -u scripts/ensemble_runs.py \
+            --run_dirs runs/phase3/p3_unified_ood_all3_deeparappi runs/phase3/p3_unified_ood_esm2_prostt5_deeparappi runs/phase3/p3_pplm_lora_fp32_deeparappi \
+            --blend_mode prob \
+            --dataset configs/datasets/deeparappi.yaml \
+            --output_root "$OUT_ROOT" \
+            --exp_name p3b_ens_p3a_unified_plus_lora_prob_deeparappi
+    fi
+fi
+
+if [ -d "runs/phase3/p3_unified_ood_all3_esmarappi" ] && [ -d "runs/phase3/p3_unified_ood_esm2_prostt5_esmarappi" ] && [ -d "runs/phase3/p3_pplm_lora_fp32_esmarappi" ]; then
+    python -u scripts/ensemble_runs.py \
+        --run_dirs runs/phase3/p3_unified_ood_all3_esmarappi runs/phase3/p3_unified_ood_esm2_prostt5_esmarappi runs/phase3/p3_pplm_lora_fp32_esmarappi \
+        --blend_mode logit \
+        --dataset configs/datasets/esmarappi.yaml \
+        --output_root "$OUT_ROOT" \
+        --exp_name p3b_ens_p3a_unified_plus_lora_logit_esmarappi
+fi
+
+echo "=================================================================="
+echo "STAGE 2: Phylogeny-Aware Centered ESM-Only Sharpened OOD Gate"
+echo "=================================================================="
+
+python -u scripts/train.py \
+    --dataset configs/datasets/deeparappi.yaml \
+    --model configs/models/unified_plant_ppi_p1.yaml \
+    --residue_h5 "$ALL3_ARA" \
+    --rice_residue_h5 "$ALL3_RICE" \
+    --pair_prior_h5 "$DEEP_PRIORS" \
+    --anchor_mode ood_gated \
+    --n_folds "$N_FOLDS" \
+    --output_root "$OUT_ROOT" \
+    --exp_name p3b_unified_phylogate_all3_deeparappi \
+    --gpu_id 0
+
+python -u scripts/train.py \
+    --dataset configs/datasets/deeparappi.yaml \
+    --model configs/models/unified_plant_ppi_p1.yaml \
+    --residue_h5 "$ESM2P_ARA" \
+    --rice_residue_h5 "$ESM2P_RICE" \
+    --pair_prior_h5 "$DEEP_PRIORS" \
+    --anchor_mode ood_gated \
+    --n_folds "$N_FOLDS" \
+    --output_root "$OUT_ROOT" \
+    --exp_name p3b_unified_phylogate_esm2_prostt5_deeparappi \
+    --gpu_id 0
+
+python -u scripts/train.py \
+    --dataset configs/datasets/esmarappi.yaml \
+    --model configs/models/unified_plant_ppi_p1.yaml \
+    --residue_h5 "$ALL3_ARA" \
+    --pair_prior_h5 "$ESM_PRIORS" \
+    --anchor_mode ood_gated \
+    --n_folds "$N_FOLDS" \
+    --output_root "$OUT_ROOT" \
+    --exp_name p3b_unified_phylogate_all3_esmarappi \
+    --gpu_id 0
+
+echo "=================================================================="
+echo "STAGE 3: Final Priority 1 Ensembles (Phylogate Unified + LoRA)"
+echo "=================================================================="
+
+python -u scripts/ensemble_runs.py \
+    --run_dirs "${OUT_ROOT}/p3b_unified_phylogate_all3_deeparappi" "${OUT_ROOT}/p3b_unified_phylogate_esm2_prostt5_deeparappi" \
+    --blend_mode logit \
+    --dataset configs/datasets/deeparappi.yaml \
+    --output_root "$OUT_ROOT" \
+    --exp_name p3b_ens_phylogate_unified_logit_deeparappi
+
+if [ -d "runs/phase3/p3_pplm_lora_fp32_deeparappi" ]; then
+    python -u scripts/ensemble_runs.py \
+        --run_dirs "${OUT_ROOT}/p3b_unified_phylogate_all3_deeparappi" "${OUT_ROOT}/p3b_unified_phylogate_esm2_prostt5_deeparappi" runs/phase3/p3_pplm_lora_fp32_deeparappi \
+        --blend_mode logit \
+        --dataset configs/datasets/deeparappi.yaml \
+        --output_root "$OUT_ROOT" \
+        --exp_name p3b_ens_phylogate_plus_lora_logit_deeparappi
+fi
+
+if [ -d "runs/phase3/p3_pplm_lora_fp32_esmarappi" ]; then
+    python -u scripts/ensemble_runs.py \
+        --run_dirs "${OUT_ROOT}/p3b_unified_phylogate_all3_esmarappi" runs/phase3/p3_pplm_lora_fp32_esmarappi \
+        --blend_mode logit \
+        --dataset configs/datasets/esmarappi.yaml \
+        --output_root "$OUT_ROOT" \
+        --exp_name p3b_ens_phylogate_plus_lora_logit_esmarappi
+fi
+
+echo "=== Generating Phase 3B Priority 1 Leaderboard ==="
+python -u scripts/compare_runs.py \
+    --runs_dir "$OUT_ROOT" \
+    --output_csv "${OUT_ROOT}/phase3b_p1_pareto_summary.csv" \
+    --output_md "${OUT_ROOT}/phase3b_p1_pareto_summary.md"
+
+echo "=== Generating Master Cross-Phase Pareto Leaderboard (Phases 1-3B) ==="
+python -u scripts/compare_runs.py \
+    --runs_dir runs/phase1_5fold runs/phase2 runs/phase2_5 runs/phase3 "$OUT_ROOT" \
+    --output_csv "${OUT_ROOT}/master_pareto_summary.csv" \
+    --output_md "${OUT_ROOT}/master_pareto_summary.md"

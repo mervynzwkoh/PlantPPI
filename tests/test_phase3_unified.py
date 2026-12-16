@@ -364,3 +364,67 @@ def test_unified_train_single_fold_end_to_end():
     )
     assert ara_det["trust_gamma_mean"] > rice_det["trust_gamma_mean"] + 0.25
     assert rice_det["ood_dist_mean"] > ara_det["ood_dist_mean"] + 0.25
+
+
+def test_phylogeny_aware_centered_ood_gate():
+    """Verify Priority 1 modality slicing (excluding 3Di), C1 centering, and sharpened gamma."""
+    from utils.ood import ProteinOODTrustEstimator
+
+    rng = np.random.RandomState(77)
+    # 3 modalities: [16 ESM-2, 16 ESM-C, 16 ProstT5 3Di]
+    # Shared strong anisotropic cone across all proteins + conserved 3Di channel (last 16 dims)
+    shared_cone = np.full(48, 8.0, dtype=np.float32)
+    ara_seq = np.concatenate([np.ones(16), -np.ones(16)]).astype(np.float32) * 0.6
+    rice_seq = np.concatenate([-np.ones(16), np.ones(16)]).astype(np.float32) * 0.6
+    conserved_3di = np.linspace(-1.0, 1.0, 16, dtype=np.float32) * 3.0
+
+    feats = {}
+    train_prots = [f"AT_TR_{i}" for i in range(40)]
+    val_prots = [f"AT_VAL_{i}" for i in range(20)]
+    rice_prots = [f"OS_{i}" for i in range(20)]
+
+    for p in train_prots + val_prots:
+        seq_part = ara_seq + rng.normal(0.0, 0.25, size=32).astype(np.float32)
+        struc_part = conserved_3di + rng.normal(0.0, 0.15, size=16).astype(np.float32)
+        feats[p] = torch.as_tensor(shared_cone + np.concatenate([seq_part, struc_part]))
+    for p in rice_prots:
+        seq_part = rice_seq + rng.normal(0.0, 0.25, size=32).astype(np.float32)
+        struc_part = conserved_3di + rng.normal(0.0, 0.15, size=16).astype(np.float32)
+        feats[p] = torch.as_tensor(shared_cone + np.concatenate([seq_part, struc_part]))
+
+    val_pairs = [(val_prots[i], val_prots[(i + 1) % len(val_prots)], 0) for i in range(len(val_prots))]
+    rice_pairs = [(rice_prots[i], rice_prots[(i + 1) % len(rice_prots)], 0) for i in range(len(rice_prots))]
+
+    # Baseline (uncentered, includes 3Di, flat gate)
+    est_base = ProteinOODTrustEstimator(k=15, gamma_min=0.20, kappa=1.5, val_quantile=0.85, gp_weight=0.0)
+    est_base.fit_proteins(train_prots, feats)
+    est_base.calibrate_from_val(val_pairs, feats)
+    g_val_base = est_base.compute_trust_gamma(est_base.score_pairs(val_pairs, feats)).mean()
+    g_rice_base = est_base.compute_trust_gamma(est_base.score_pairs(rice_pairs, feats)).mean()
+
+    # Priority 1 (C1-standardized L2, ESM-only excluding last 3Di modality, k=3, sharpened q95/kappa=3.5)
+    est_p1 = ProteinOODTrustEstimator(
+        k=3,
+        gamma_min=0.15,
+        kappa=3.5,
+        val_quantile=0.95,
+        gp_weight=0.0,
+        distance_metric="standardized_l2",
+        pair_agg="max",
+        modality_dims=[16, 16, 16],
+        exclude_last_modality=True,
+    )
+    est_p1.fit_proteins(train_prots, feats)
+    assert est_p1.ood_dim == 32  # excluded trailing 16-d 3Di modality
+    est_p1.calibrate_from_val(val_pairs, feats)
+
+    d_val_p1 = est_p1.score_pairs(val_pairs, feats)
+    d_rice_p1 = est_p1.score_pairs(rice_pairs, feats)
+    g_val_p1 = est_p1.compute_trust_gamma(d_val_p1).mean()
+    g_rice_p1 = est_p1.compute_trust_gamma(d_rice_p1).mean()
+
+    # Priority 1 must keep in-distribution Arabidopsis high (>0.90) AND push Rice low (<0.25)
+    assert g_val_p1 > 0.90, f"Expected Arabidopsis gamma > 0.90, got {g_val_p1:.3f}"
+    assert g_rice_p1 < 0.25, f"Expected Rice gamma < 0.25, got {g_rice_p1:.3f}"
+    assert (g_val_p1 - g_rice_p1) > (g_val_base - g_rice_base)
+

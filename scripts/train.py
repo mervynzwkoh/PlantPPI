@@ -686,6 +686,11 @@ def train_single_fold(
             kappa=float(ood_cfg.get("kappa", 1.5)),
             val_quantile=float(ood_cfg.get("val_quantile", 0.85)),
             gp_weight=float(ood_cfg.get("gp_weight", 0.35)),
+            distance_metric=str(ood_cfg.get("distance_metric", "cosine")),
+            pair_agg=str(ood_cfg.get("pair_agg", "max")),
+            modality_dims=modality_dims,
+            ood_modality_indices=ood_cfg.get("ood_modality_indices"),
+            exclude_last_modality=bool(ood_cfg.get("exclude_last_modality", False)),
         )
         train_prots = sorted({p1 for p1, _, _ in train_pairs} | {p2 for _, p2, _ in train_pairs})
         ood_estimator.fit_proteins(train_prots, feature_dict)
@@ -711,8 +716,9 @@ def train_single_fold(
         )
         print(
             f"  [Fold {fold_idx}] Calibrated C1-only OOD trust gate: "
-            f"emb_mean={ood_state['emb_mean']:.4f}, use_gp={bool(ood_state['use_gp'])}, "
-            f"tau_c1={ood_state['tau_c1']:.4f}"
+            f"metric={ood_estimator.distance_metric}, ood_dim={int(ood_state['ood_dim'])}, "
+            f"k={int(ood_state['k'])}, emb_mean={ood_state['emb_mean']:.4f}, "
+            f"use_gp={bool(ood_state['use_gp'])}, tau_c1={ood_state['tau_c1']:.4f}"
         )
 
     temperature, cal_bias = 1.0, 0.0
